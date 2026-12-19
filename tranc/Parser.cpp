@@ -79,6 +79,7 @@ void VoodooHDADevice::scanCodecs()
 			codec->numVerbsSent = 0;
 			codec->numFuncGroups = 0;
 			codec->intelVendorNid = 0;
+			codec->lateProbed = false;
 			codec->cad = i;
 			mCodecs[i] = codec;
 			probeCodec(codec);
@@ -313,7 +314,8 @@ void VoodooHDADevice::probeFunction(Codec *codec, nid_t nid)
 				((control->ossmask == 0) ? " [UNUSED]" : ""));
 	}
 */	
-	createPrefPanelMemoryBuf(funcGroup);
+	if (!mLateProbing)
+		createPrefPanelMemoryBuf(funcGroup);
 }
 
 void VoodooHDADevice::powerup(FunctionGroup *funcGroup)
@@ -1856,7 +1858,32 @@ void VoodooHDADevice::audioBindAssociation(FunctionGroup *funcGroup)
 		errorMsg("Wrong channels number %d!\n", cnt);
 		return;
 	}
-	if (mNumChannels == 0) {
+	if (mLateProbeMode && mNumChannels + cnt <= mChannelsCap) {
+		/* hdmi-audio: room reserved, mChannels stays where the engines point */
+	} else if (mLateProbeMode && mStarted) {
+		/* cannot happen (lateProbeCodecs checks the room first); never realloc under live engines */
+		errorMsg("VoodooHDA HDMI: no channel room for late codec (%d + %d > %d)\n", mNumChannels, cnt, mChannelsCap);
+		for (int j = 0; j < funcGroup->audio.numAssocs; j++)
+			assocs[j].enable = 0;
+		return;
+	} else if (mLateProbeMode) {
+		/* hdmi-audio: boot-time binds: reserve 64 spare channels so a late codec never moves mChannels */
+		int cap = mNumChannels + cnt + 64;
+		Channel *ch = (Channel *) allocMem(sizeof (Channel) * cap);
+		if (!ch) {
+			errorMsg("Channels memory allocation failed!\n");
+			return;
+		}
+		bzero(ch, sizeof (Channel) * cap);
+		if (mNumChannels) {
+			memcpy(ch, mChannels, sizeof (Channel) * mNumChannels);
+			freeMem(mChannels);
+			for (int j = 0; j < mNumChannels; j++)
+				ch[j].caps.formats = ch[j].formats;
+		}
+		mChannels = ch;
+		mChannelsCap = cap;
+	} else if (mNumChannels == 0) {
 		mChannels = (Channel *) allocMem(sizeof (Channel) * cnt);
 		if (!mChannels) {
 			errorMsg("Channels memory allocation failed!\n");
@@ -3683,6 +3710,14 @@ UInt32 VoodooHDADevice::widgetPinGetConfig(Widget *widget)
 	    widget->funcGroup->codec->vendorId == INTEL_VENDORID) {
 		config &= (~HDA_CONFIG_DEFAULTCONF_ASSOCIATION_MASK);
 		config |= ((15U << HDA_CONFIG_DEFAULTCONF_ASSOCIATION_SHIFT) & HDA_CONFIG_DEFAULTCONF_ASSOCIATION_MASK);
+	}
+	/* hdmi-audio x3e: late-probed Intel display codec: pins without a sink get "no connection", so the 4 converters go
+	 * to the pins that drive a display (mask from intelSinkScan(); empty mask = stock behaviour) */
+	if (mLateProbing && mIntelSinkMask && widget->funcGroup->codec->vendorId == INTEL_VENDORID &&
+	    HDA_PARAM_AUDIO_WIDGET_CAP_DIGITAL(widget->params.widgetCap) && nid >= 4 && nid <= 15 &&
+	    !(mIntelSinkMask & (1U << nid))) {
+		config &= ~HDA_CONFIG_DEFAULTCONF_CONNECTIVITY_MASK;
+		config |= HDA_CONFIG_DEFAULTCONF_CONNECTIVITY_NONE;
 	}
 
 	if (config != orig)

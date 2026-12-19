@@ -3815,6 +3815,15 @@ IOReturn VoodooHDAEngine::clipOutputSamples(const void *mixBuf, void *sampleBuf,
         floatMixBuf2[i] *= Boost;
       }
     }
+    if (mSoftVol) {	/* hdmi-audio x3f: software volume/mute (Intel HDMI/DP engines only) */
+      UInt32 nch = streamFormat->fNumChannels ? streamFormat->fNumChannels : 1;
+      Float32 gl = mSoftMuted ? 0.0f : mSoftGain[0], gr = mSoftMuted ? 0.0f : mSoftGain[1];
+      if (gl != 1.0f || gr != 1.0f)
+        for (UInt32 i = 0; i < numSamples; i++) {
+          UInt32 c = (firstSample + i) % nch;
+          floatMixBuf[i] *= (c == 0) ? gl : (c == 1) ? gr : (gl + gr) * 0.5f;
+        }
+    }
 //    floatMixBufOld = floatMixBuf2 + numSamples - base * 2;
 
 		

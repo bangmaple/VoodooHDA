@@ -210,6 +210,27 @@ bool VoodooHDADevice::init(OSDictionary *dict)
 	mNotificationObj = NULL;
 	mNumHDMIEngines = 0;
 	bzero(mHDMIEngines, sizeof(mHDMIEngines));
+	mLateProbeMode = 0;
+	mLateProbeTicks = 0;
+	mChannelsCap = 0;
+	mLateProbing = false;
+	mStarted = false;
+	mRelinksLeft = 2;
+	mLateSkipped = 0;
+	mIntelSinkMask = 0;
+	mIntelDefer = 0;
+	mUnshareMoved = 0;
+	bzero(mChanStarts, sizeof(mChanStarts));
+	mIntelSinkText[0] = 0;
+	bzero(mSlotActRet, sizeof(mSlotActRet));
+	mRelinkAt = 135;	/* 30 s into the 5 min window */
+	mRelinkSkipLogged = false;
+	if (PE_parse_boot_argn("vhda-lateprobe", &boot_arg, sizeof boot_arg))
+		mLateProbeMode = (boot_arg > 3U) ? 3U : boot_arg;
+	else if (PE_parse_boot_argn("-vhdalateprobe", &boot_arg, sizeof boot_arg))
+		mLateProbeMode = 1U;
+	if (mLateProbeMode)
+		IOLog("VoodooHDA HDMI: late codec probe enabled, mode %u\n", (unsigned)mLateProbeMode);
 //	IOLog("VoodooHDA DBG: init() called, dict=%p\n", dict);
 	if (!super::init(dict)) {
 		IOLog("VoodooHDA DBG: super::init() FAILED\n");
@@ -856,6 +877,15 @@ bool VoodooHDADevice::initHardware(IOService *provider)
 	}
 	UNLOCK();
 
+	if (mLateProbeMode && mTimerSource) {
+		/* hdmi-audio: poll STATESTS every 2 s for 5 min for codecs that come up after start
+		 * (the Intel display codec appears only once the display driver powers it) */
+		mLateProbeTicks = 150;
+		mStarted = true;
+		mTimerSource->setTimeoutMS(2000);
+		mTimerSource->enable();
+	}
+
 	result = true;
 done:
 	if (!result)
@@ -1050,10 +1080,12 @@ bool VoodooHDADevice::createAudioEngine(Channel *channel)
         audioEngine->retain(); // Удерживаем ссылку для нашего массива
         
         // 🔧 СТРОГАЯ ПРОВЕРКА: и presence, и валидный ELD
-        UInt32 pinSense = sendCommand(HDA_CMD_GET_PIN_SENSE(codec->cad, hdmiPin), codec->cad);
+        bool intelLate = mLateProbeMode && codec->intelVendorNid;	/* x3c */
+        UInt32 pinSense = intelLate ? intelHdmiSensePin(codec->cad, hdmiPin) :
+            sendCommand(HDA_CMD_GET_PIN_SENSE(codec->cad, hdmiPin), codec->cad);
         
         if (!atiHDMI && pinSense == HDAC_INVALID) pinSense = 0U;
-        bool hasPresence = (pinSense & (1U << 31)) != 0;
+        bool hasPresence = intelLate ? intelSinkPresent(pinSense) : (pinSense & (1U << 31)) != 0;
         bool eldValid = (pinSense & HDA_CMD_GET_PIN_SENSE_ELD_VALID) != 0;
                 
         // Проверяем наличие ELD/EDID. В VoodooHDA данные монитора приходят как ELD.
@@ -1072,7 +1104,12 @@ bool VoodooHDADevice::createAudioEngine(Channel *channel)
          * channels exist. */
         if (!atiHDMI && hasPresence) {
           (void) setHDMIEngineDisplayName(NULL, slot, false);
-          if (activateAudioEngine(audioEngine) == kIOReturnSuccess) {
+          if (intelLate && w)
+            intelHdmiNameEngine(slot, w);	/* x3c: monitor name from the ELD */
+          IOReturn aret = activateAudioEngine(audioEngine);
+          if (intelLate && mNumHDMIEngines < 16)
+            mSlotActRet[mNumHDMIEngines] = aret;
+          if (aret == kIOReturnSuccess) {
             slot->activated = true;
             result = true;
           }
@@ -1201,6 +1238,8 @@ bool VoodooHDADevice::resume()
 	logMsg("Resetting controller...\n");
 	if (!resetController(true)) {
 		errorMsg("error: resetController failed\n");
+		if (mLateProbeMode)
+			UNLOCK();	/* hdmi-audio x3: do not return with mLock held (stock leaks it here) */
 		return false;
 	}
 
@@ -1221,10 +1260,18 @@ bool VoodooHDADevice::resume()
 	writeData32(HDAC_INTCTL, HDAC_INTCTL_CIE | HDAC_INTCTL_GIE);
 	IODelay(1000);
 
+	UInt16 resumeStateStatus = mLateProbeMode ? readData16(HDAC_STATESTS) : 0;
 	for (int codecNum = 0; codecNum < HDAC_CODEC_MAX; codecNum++) {
 		Codec *codec = mCodecs[codecNum];
 		if (!codec)
 			continue;
+		if (codec->lateProbed && !HDAC_STATESTS_SDIWAKE(resumeStateStatus, codecNum)) {
+			/* hdmi-audio: the display codec is not up yet after wake; skip it rather than
+			 * time out on every restore verb */
+			errorMsg("VoodooHDA HDMI: late codec #%d absent after resume (STATESTS 0x%04x), not restored\n",
+					codecNum, (unsigned)resumeStateStatus);
+			continue;
+		}
 		for (int funcGroupNum = 0; funcGroupNum < codec->numFuncGroups; funcGroupNum++) {
 			FunctionGroup *funcGroup = &codec->funcGroups[funcGroupNum];
 			if (funcGroup->nodeType != HDA_PARAM_FCT_GRP_TYPE_NODE_TYPE_AUDIO) {
@@ -1263,6 +1310,16 @@ bool VoodooHDADevice::resume()
 			continue;
 		}
 		mChannels[i].flags &= ~HDAC_CHN_SUSPEND;
+	}
+
+	mRelinkAt = 0;	/* a wake was a link reset already; relinkForLateCodec() sets its own next point */
+	mRtkHpDone = false;	/* x3i: redo the ALC236 headphone init after the codec reset */
+	if (mLateProbeMode && !intelCodecProbed() && mLateProbeTicks < 30) {
+		/* hdmi-audio x3: a wake (or a relink) is a full link reset with the display audio powered, which is when
+		 * the Intel display codec announces itself on Linux; look for it again for 60 s */
+		mLateProbeTicks = 30;
+		IOLog("VoodooHDA HDMI: resume: STATESTS 0x%04x, late probe re-armed for 60 s\n",
+				(unsigned)readData16(HDAC_STATESTS));
 	}
 
 	UNLOCK();
@@ -2800,11 +2857,23 @@ void VoodooHDADevice::timeoutOccurred(OSObject *owner, IOTimerEventSource *sourc
     device->logMsg("total interrupts: %lld (%lld channel interrupts)\n", device->mTotalInt,
 			device->mTotalChanInt);
 
+	if (device->mLateProbeTicks > 0) {
+		device->mLateProbeTicks--;
+		/* hdmi-audio x3, mode 3: if the display codec has not shown up 30 s / 2 min after start, reset the link
+		 * once more (the suspend/resume sequence), only while no stream runs */
+		if (device->mLateProbeMode >= 3 && device->mRelinksLeft > 0 && device->mRelinkAt > 0 &&
+				device->mLateProbeTicks <= device->mRelinkAt && !device->intelCodecProbed())
+			device->relinkForLateCodec();
+		device->lateProbeCodecs();
+	}
+
 	device->lock(__FUNCTION__);
 	device->intelHdmiPollPresence();
 	device->unlock(__FUNCTION__);
+	if (device->mLateProbeMode)
+		device->headsetMicPoll();	/* x3d: the combo-jack mic is visible only with a headset plugged */
 
-	source->setTimeoutMS(10000);
+	source->setTimeoutMS(device->mLateProbeTicks > 0 ? 2000 : 10000);
 }
 
 /********************************************************************************************/
@@ -3142,6 +3211,13 @@ Channel *VoodooHDADevice::channelInit(PcmDevice *pcmDevice, int direction)
 	for (int i = 0; i < mNumChannels && i < chid; i++)
 		if (channel->direction == mChannels[i].direction)
 			ord++;
+	if (mLateProbing && ord >= ((direction == PCMDIR_PLAY) ? mOutStreamsSup : mInStreamsSup)) {
+		/* hdmi-audio: late codec, no free stream descriptor of this direction */
+		errorMsg("VoodooHDA HDMI: late channel %d: no free %s stream (ord %d)\n", chid,
+				(direction == PCMDIR_PLAY) ? "output" : "input", ord);
+		channel->numBlocks = 0;
+		return NULL;
+	}
 	if (direction == PCMDIR_PLAY)
 		channel->off = (mInStreamsSup + ord) << 5;
 	else
@@ -3301,6 +3377,8 @@ void VoodooHDADevice::channelStart(Channel *channel, const bool shouldLock)
 {
   if (shouldLock)
     LOCK();
+  if (mLateProbeMode && channel >= mChannels && channel < mChannels + 64)
+    mChanStarts[channel - mChannels]++;	/* x3j diag */
   
   if (channel->pcmDevice && channel->pcmDevice->digital >= 2) {
     nid_t pin = getHDMIPinForChannel(channel);
@@ -3415,8 +3493,8 @@ void VoodooHDADevice::intelHdmiPollPresence()
 		if (slot->activated || slot->cad < 0 || slot->cad >= HDAC_CODEC_MAX || !mCodecs[slot->cad] ||
 				!mCodecs[slot->cad]->intelVendorNid)
 			continue;
-		UInt32 sense = sendCommand(HDA_CMD_GET_PIN_SENSE(slot->cad, slot->pinNid), slot->cad);
-		if (sense == HDAC_INVALID || !(sense & (1U << 31)))
+		UInt32 sense = intelHdmiSensePin(slot->cad, slot->pinNid);
+		if (mLateProbeMode ? !intelSinkPresent(sense) : (sense == HDAC_INVALID || !(sense & (1U << 31))))
 			continue;
 		/* Same steps as updateHDMIEnginePresence() uses to activate one engine */
 		(void) setHDMIEngineDisplayName(NULL, slot, false);
@@ -3424,9 +3502,126 @@ void VoodooHDADevice::intelHdmiPollPresence()
 		if (widget)
 			slot->engine->mPortType = HDA_PARAM_PIN_CAP_DP(widget->pin.cap) ?
 					kIOAudioDeviceTransportTypeDisplayPort : kIOAudioDeviceTransportTypeHdmi;
-		if (activateAudioEngine(slot->engine) == kIOReturnSuccess)
+		if (mLateProbeMode && widget)
+			intelHdmiNameEngine(slot, widget);	/* x3b: ELD monitor name + HDMI/DP, unique per pin */
+		IOReturn aret = activateAudioEngine(slot->engine);
+		if (mLateProbeMode)
+			mSlotActRet[i] = aret;
+		if (aret == kIOReturnSuccess)
 			slot->activated = true;
 	}
+	if (mLateProbeMode)
+		intelUnshareAll();	/* x3i: idle pins must not sit on an active output's converter, before any stream */
+	if (mLateProbeMode)
+		intelHdmiPublishState();
+}
+
+/*
+ * hdmi-audio x3b (vhda-lateprobe only): name an Intel HDMI/DP engine from the ELD of the device entry
+ * intelHdmiSensePin() selected (monitor name at ELD byte 20, length in byte 4 bits 4:0; connection type in
+ * byte 5 bits 3:2, 0 = HDMI, 1 = DP).  Without a usable name: "HDMI/DP Audio (pin N)", so two displays never share
+ * a name.  Caller holds mLock; the engine is not active yet.
+ */
+void VoodooHDADevice::intelHdmiNameEngine(HDMIEngineSlot *slot, Widget *widget)
+{
+	char name[48];
+	int mnl = 0;
+	bool dp = false;
+
+	hdaa_eld_handler(widget);	/* reads the ELD with GET_HDMI_ELDD when the pin reports ELD valid */
+	if (widget->eld && widget->eld_len >= 20) {
+		mnl = widget->eld[4] & 0x1f;
+		dp = ((widget->eld[5] >> 2) & 3) == 1;
+		if (20 + mnl > widget->eld_len)
+			mnl = widget->eld_len - 20;
+	}
+	int n = 0;
+	for (int i = 0; i < mnl && n < (int)sizeof(name) - 1; i++) {
+		char c = (char)widget->eld[20 + i];
+		if (c >= 0x20 && c < 0x7f)
+			name[n++] = c;
+	}
+	while (n > 0 && name[n - 1] == ' ')
+		n--;
+	name[n] = 0;
+	if (n > 0)
+		snprintf(slot->engine->mPortNameBuf, sizeof(slot->engine->mPortNameBuf), "%s (%s)", name,
+				dp ? "DisplayPort" : "HDMI");
+	else
+		snprintf(slot->engine->mPortNameBuf, sizeof(slot->engine->mPortNameBuf), "HDMI/DP Audio (pin %d)",
+				(int)slot->pinNid);
+	slot->engine->mPortName = slot->engine->mPortNameBuf;
+	if (widget->eld && widget->eld_len >= 20)
+		slot->engine->mPortType = dp ? kIOAudioDeviceTransportTypeDisplayPort : kIOAudioDeviceTransportTypeHdmi;
+}
+
+/*
+ * hdmi-audio x3b (vhda-lateprobe only): this kext's IOLog/printf lines are not in the unified log on this machine
+ * (OpenCore-injected kext), so the state goes into the IORegistry instead:
+ *   ioreg -rw0 -c VoodooHDADevice -k VoodooHDA-HDMI
+ * One entry per HDMI engine slot: pin, device entry selected, pin sense, active, name; plus the late-probe counters.
+ * Caller holds mLock.  Slots that are not active also get the pin sense of entries 0..3 (no stream runs on them).
+ */
+void VoodooHDADevice::intelHdmiPublishState()
+{
+	static char buf[2048];	/* mLock held: one caller at a time */
+	int len = snprintf(buf, sizeof(buf), "OSS %d ISS %d channels %d late-skipped %d HDMI-slots %d sinkmask 0x%04x "
+			"defer %d unshare %d scan[%s ] |", mOutStreamsSup, mInStreamsSup, mNumChannels, mLateSkipped,
+			mNumHDMIEngines, (unsigned)mIntelSinkMask, mIntelDefer, mUnshareMoved, mIntelSinkText);
+	for (int i = 0; i < mNumHDMIEngines && i < 16 && len < (int)sizeof(buf) - 260; i++) {
+		HDMIEngineSlot *slot = &mHDMIEngines[i];
+		if (slot->cad < 0 || slot->cad >= HDAC_CODEC_MAX || !mCodecs[slot->cad])
+			continue;
+		nid_t cad = slot->cad, pin = slot->pinNid;
+		UInt32 cur = sendCommand(HDA_CMD_12BIT(cad, pin, 0xf35, 0), cad);
+		UInt32 sense = sendCommand(HDA_CMD_GET_PIN_SENSE(cad, pin), cad);
+		len += snprintf(buf + len, sizeof(buf) - len, " cad%d pin%d dev%u sense %08x %s ret %x '%s'", (int)cad, (int)pin,
+				(unsigned)(cur & 0x3f), (unsigned)sense, slot->activated ? "ACTIVE" : "idle", (unsigned)mSlotActRet[i],
+				(slot->engine && slot->engine->mPortName) ? slot->engine->mPortName : "-");
+		if (slot->activated && slot->channel && mCodecs[cad]->intelVendorNid) {
+			/* x3h: what the hardware is set to (read during playback): pin conn select, pin ctl, out amp L/R,
+			 * converter nid, its stream/channel, format, digital control (DIGEN bit 0), channel count, # of other
+			 * pins/entries on our converter */
+			nid_t cvt = slot->channel->io[0];
+			UInt32 sel = sendCommand(HDA_CMD_12BIT(cad, pin, 0xf01, 0), cad);
+			UInt32 pctl = sendCommand(HDA_CMD_12BIT(cad, pin, 0xf07, 0), cad);
+			UInt32 ampl = sendCommand(HDA_CMD_4BIT(cad, pin, 0xb, 0xa000), cad);
+			UInt32 ampr = sendCommand(HDA_CMD_4BIT(cad, pin, 0xb, 0x8000), cad);
+			UInt32 sc = sendCommand(HDA_CMD_12BIT(cad, cvt, 0xf06, 0), cad);
+			UInt32 fmt = sendCommand(HDA_CMD_4BIT(cad, cvt, 0xa, 0), cad);
+			UInt32 dig = sendCommand(HDA_CMD_12BIT(cad, cvt, 0xf0d, 0), cad);
+			UInt32 cc = sendCommand(HDA_CMD_12BIT(cad, cvt, 0xf2d, 0), cad);
+			Widget *pw = widgetGet(slot->channel->funcGroup, pin);
+			int shared = 0;
+			for (nid_t o = 4; o <= 15; o++) {
+				if (o == pin)
+					continue;
+				UInt32 os = sendCommand(HDA_CMD_12BIT(cad, o, 0xf01, 0), cad);
+				UInt32 oc = sendCommand(HDA_CMD_12BIT(cad, o, 0xf07, 0), cad);
+				if (os != HDAC_INVALID && (os & 0xff) == (sel & 0xff) && oc != HDAC_INVALID && (oc & 0x40))
+					shared++;	/* x3k: only pins that output */
+			}
+			len += snprintf(buf + len, sizeof(buf) - len, " {sel %x ctl %x amp %x/%x cvt %d sc %x fmt %x dig %x cc %x "
+					"shared %d sid %d run %d starts %d conn[%d %d %d %d]}", (unsigned)sel, (unsigned)pctl, (unsigned)ampl,
+					(unsigned)ampr, (int)cvt, (unsigned)sc, (unsigned)fmt, (unsigned)dig, (unsigned)cc, shared,
+					(int)slot->channel->streamId, (slot->channel->flags & HDAC_CHN_RUNNING) ? 1 : 0,
+					(slot->channel >= mChannels && slot->channel < mChannels + 64) ? mChanStarts[slot->channel - mChannels] : -1,
+					pw ? (int)pw->conns[0] : -1, pw ? (int)pw->conns[1] : -1, pw ? (int)pw->conns[2] : -1,
+					pw ? (int)pw->conns[3] : -1);
+		}
+		if (!slot->activated && cur != HDAC_INVALID && mCodecs[cad]->intelVendorNid) {
+			len += snprintf(buf + len, sizeof(buf) - len, " [");
+			for (UInt32 dev = 0; dev < 4; dev++) {
+				sendCommand(HDA_CMD_12BIT(cad, pin, 0x735, dev), cad);
+				UInt32 s = sendCommand(HDA_CMD_GET_PIN_SENSE(cad, pin), cad);
+				len += snprintf(buf + len, sizeof(buf) - len, "%s%08x", dev ? " " : "", (unsigned)s);
+			}
+			sendCommand(HDA_CMD_12BIT(cad, pin, 0x735, cur & 0x3f), cad);
+			len += snprintf(buf + len, sizeof(buf) - len, "]");
+		}
+		len += snprintf(buf + len, sizeof(buf) - len, ";");
+	}
+	setProperty("VoodooHDA-HDMI", buf);
 }
 
 /*
@@ -3447,6 +3642,522 @@ void VoodooHDADevice::intelHdmiPrepareStream(Channel *channel)
 		sendCommand(HDA_CMD_SET_POWER_STATE(cad, channel->io[i], HDA_CMD_POWER_STATE_D0), cad);
 	if (pin != (nid_t)-1)
 		sendCommand(HDA_CMD_SET_POWER_STATE(cad, pin, HDA_CMD_POWER_STATE_D0), cad);
+	if (mLateProbeMode && pin != (nid_t)-1) {
+		/* hdmi-audio x3: select the device entry that carries the sink (it resets to 0 after a wake), then
+		 * re-apply the pin's converter selection, which is per device entry */
+		Widget *w = widgetGet(channel->funcGroup, pin);
+		(void) intelHdmiSensePin(cad, pin);
+		if (w && w->selconn >= 0) {
+			sendCommand(HDA_CMD_SET_CONNECTION_SELECT_CONTROL(cad, pin, w->selconn), cad);
+			intelUnshareConverter(channel, pin, w->selconn);
+		}
+	}
+}
+
+/*
+ * hdmi-audio x3h (vhda-lateprobe only): Linux intel_not_share_assigned_cvt().  On Haswell+ Intel display codecs a
+ * converter must feed only one pin/device entry; every pin's connection select (and every device entry of it) defaults
+ * to index 0, so a stream on the converter at index 0 is shared with all the idle pins and the sink gets no audio.
+ * Before a stream: every other pin / device entry that selects our converter index is moved to a converter no active
+ * HDMI engine uses.  Caller holds mLock.  mUnshareMoved counts the moves (ioreg VoodooHDA-HDMI).
+ */
+/* x3i: unshare every active Intel HDMI/DP pin's converter (mLock held); cheap when nothing selects it */
+void VoodooHDADevice::intelUnshareAll()
+{
+	for (int i = 0; i < mNumHDMIEngines && i < 16; i++) {
+		HDMIEngineSlot *slot = &mHDMIEngines[i];
+		if (!slot->activated || !slot->channel || slot->cad < 0 || slot->cad >= HDAC_CODEC_MAX ||
+				!mCodecs[slot->cad] || !mCodecs[slot->cad]->intelVendorNid)
+			continue;
+		Widget *w = widgetGet(slot->channel->funcGroup, slot->pinNid);
+		if (w && w->selconn >= 0)
+			intelUnshareConverter(slot->channel, slot->pinNid, w->selconn);
+	}
+}
+
+void VoodooHDADevice::intelUnshareConverter(Channel *channel, nid_t pin, int ourIdx)
+{
+	nid_t cad = channel->funcGroup->codec->cad;
+	UInt32 used = 1U << ourIdx;
+	nid_t activePins[16];
+	int activeIdx[16], na = 0;
+
+	for (int i = 0; i < mNumHDMIEngines && i < 16; i++) {
+		HDMIEngineSlot *slot = &mHDMIEngines[i];
+		if (slot->cad != cad || !slot->channel)
+			continue;
+		Widget *sw = widgetGet(slot->channel->funcGroup, slot->pinNid);
+		if (sw && sw->selconn >= 0 && sw->selconn < 32) {
+			used |= 1U << sw->selconn;
+			activePins[na] = slot->pinNid;
+			activeIdx[na++] = sw->selconn;
+		}
+	}
+	Widget *w = widgetGet(channel->funcGroup, pin);
+	int nconns = (w && w->nconns > 0) ? w->nconns : 4;
+	int freeIdx = -1;
+	for (int k = nconns - 1; k >= 0; k--)
+		if (!(used & (1U << k))) { freeIdx = k; break; }
+	if (freeIdx < 0)
+		return;
+	/*
+	 * x3j: the connection select is per PIN here, not per device entry: device entries only get their own state in
+	 * DP1.2/MST mode (vendor verb 0x781 bit 1, Linux intel_haswell_fixup_enable_dp12), which is off.  x3h/x3i walked
+	 * entries 1..3 of the active pins too and so moved the live pins themselves onto the spare converter (both read
+	 * "sel 3", the stream ran on another converter: silence, and the counter churned every poll).  Only idle pins are
+	 * moved now, and an active pin is put back on its own converter if anything moved it.
+	 */
+	for (nid_t nid = 4; nid <= 15; nid++) {
+		int own = -1;
+		for (int a = 0; a < na; a++)
+			if (activePins[a] == nid)
+				own = activeIdx[a];
+		UInt32 sel = sendCommand(HDA_CMD_12BIT(cad, nid, 0xf01, 0), cad);
+		if (sel == HDAC_INVALID)
+			continue;
+		UInt32 octl = sendCommand(HDA_CMD_12BIT(cad, nid, 0xf07, 0), cad);
+		if (own < 0 && (octl == HDAC_INVALID || !(octl & 0x40)))
+			continue;	/* x3k: a pin with its output off carries nothing; its select does not stick anyway */
+		if (own >= 0) {
+			if ((int)(sel & 0xff) != own) {
+				sendCommand(HDA_CMD_12BIT(cad, nid, 0x701, own), cad);
+				mUnshareMoved += 1000;	/* an active pin had to be put back */
+			}
+			continue;
+		}
+		if ((int)(sel & 0xff) == ourIdx) {
+			sendCommand(HDA_CMD_12BIT(cad, nid, 0x701, freeIdx), cad);
+			mUnshareMoved++;
+		}
+	}
+}
+
+/*
+ * hdmi-audio x3 (only with vhda-lateprobe): Intel display codec pins (ADL-P/MTL/ARL: 4 device entries per pin, one
+ * per transcoder, Linux patch_i915_tgl_hdmi dev_num 4) report the sink on the device entry the display engine feeds,
+ * which need not be entry 0.  Reads the pin sense; if entry 0 shows nothing, tries entries 0..3 (Device Select verb
+ * 0x735 / 0xF35) and leaves the one with presence selected, so ELD reads, converter selection and the infoframe go
+ * to it.  Returns that entry's pin sense, or the first sense when none shows presence (selection restored).
+ * Caller holds mLock.
+ */
+UInt32 VoodooHDADevice::intelHdmiSensePin(nid_t cad, nid_t pin)
+{
+	UInt32 sense = sendCommand(HDA_CMD_GET_PIN_SENSE(cad, pin), cad);
+	if (!mLateProbeMode || sense == HDAC_INVALID || intelSinkPresent(sense))
+		return sense;
+	UInt32 cur = sendCommand(HDA_CMD_12BIT(cad, pin, 0xf35, 0), cad);
+	if (cur == HDAC_INVALID)
+		return sense;
+	for (UInt32 dev = 0; dev < 4; dev++) {
+		sendCommand(HDA_CMD_12BIT(cad, pin, 0x735, dev), cad);
+		UInt32 s = sendCommand(HDA_CMD_GET_PIN_SENSE(cad, pin), cad);
+		if (intelSinkPresent(s)) {
+			if (dev != (cur & 0x3f))
+				IOLog("VoodooHDA HDMI: codec #%d pin %d: sink on device entry %u (was %u), sense 0x%08x\n",
+						(int)cad, (int)pin, (unsigned)dev, (unsigned)(cur & 0x3f), (unsigned)s);
+			return s;
+		}
+	}
+	sendCommand(HDA_CMD_12BIT(cad, pin, 0x735, cur & 0x3f), cad);
+	return sense;
+}
+
+/*
+ * hdmi-audio x3d (vhda-lateprobe only): the analog codec's external jack microphone pin (Mic In, Jack connectivity,
+ * presence detect capable) of an input channel, or -1.  On this machine: ALC236 nid 25 0x03a1e040 "Microphone (White
+ * Left)", the headset (combo) jack mic; the internal DMIC is on the DSP (ArlDmic), not on this codec.
+ */
+nid_t VoodooHDADevice::headsetMicPin(Channel *channel)
+{
+	if (!channel || !channel->funcGroup || !channel->funcGroup->codec || channel->assocNum < 0 ||
+			channel->direction != PCMDIR_REC || channel->funcGroup->codec->vendorId == INTEL_VENDORID)
+		return (nid_t)-1;
+	AudioAssoc *assoc = &channel->funcGroup->audio.assocs[channel->assocNum];
+	for (int j = 0; j < 16; j++) {
+		if (assoc->pins[j] <= 0)
+			continue;
+		Widget *w = widgetGet(channel->funcGroup, assoc->pins[j]);
+		if (!w || w->type != HDA_PARAM_AUDIO_WIDGET_CAP_TYPE_PIN_COMPLEX)
+			continue;
+		UInt32 conf = w->pin.config;
+		if (HDA_CONFIG_DEFAULTCONF_DEVICE(conf) == 10 && HDA_CONFIG_DEFAULTCONF_CONNECTIVITY(conf) == 0 &&
+				HDA_PARAM_PIN_CAP_PRESENCE_DETECT_CAP(w->pin.cap))
+			return assoc->pins[j];
+	}
+	return (nid_t)-1;
+}
+
+/* x3d: called from the timer, mLock not held.  Hide/show each headset-mic input engine by jack presence. */
+void VoodooHDADevice::headsetMicPoll()
+{
+	VoodooHDAEngine *eng[8];
+	bool present[8];
+	int n = 0;
+
+	LOCK();
+	for (int i = 0; i < mNumChannels && n < 8; i++) {
+		nid_t pin = headsetMicPin(&mChannels[i]);
+		if (pin == (nid_t)-1)
+			continue;
+		VoodooHDAEngine *e = lookupEngine(i);
+		if (!e)
+			continue;
+		nid_t cad = mChannels[i].funcGroup->codec->cad;
+		UInt32 sense = sendCommand(HDA_CMD_GET_PIN_SENSE(cad, pin), cad);
+		eng[n] = e;
+		present[n] = sense != HDAC_INVALID && (sense & (1U << 31));
+		n++;
+	}
+	analogJackPoll();	/* x3h */
+	UNLOCK();
+	for (int i = 0; i < n; i++)
+		eng[i]->setHeadsetHidden(!present[i], true);
+}
+
+/*
+ * hdmi-audio x3h (vhda-lateprobe only), mLock held: analog codec headphone pins (HP Out, Jack): with a headphone
+ * present, make sure the pin drives (pin ctl OUT 0x40 | HP 0x80) and its output amp is unmuted (gain kept).  The stock
+ * jack switch only mutes the speaker / unmutes the HP through mixer controls.  The state goes to ioreg
+ * "VoodooHDA-Analog": per output pin: sense, pin ctl, out amp L/R, EAPD (verb F0C).
+ */
+/* x3i: Realtek processing coefficients (vendor widget 0x20, or the coefex nid): Linux alc_read/write_coefex_idx */
+UInt32 VoodooHDADevice::rtkCoefRead(nid_t cad, nid_t nid, UInt32 idx)
+{
+	sendCommand(HDA_CMD_4BIT(cad, nid, 0x5, idx & 0xffff), cad);
+	return sendCommand(HDA_CMD_4BIT(cad, nid, 0xc, 0), cad);
+}
+
+void VoodooHDADevice::rtkCoefUpdate(nid_t cad, nid_t nid, UInt32 idx, UInt32 mask, UInt32 val)
+{
+	UInt32 v = rtkCoefRead(cad, nid, idx);
+	if (v == HDAC_INVALID)
+		return;
+	UInt32 nv = (v & ~mask) | (val & mask);
+	if (nv == (v & 0xffff))
+		return;
+	sendCommand(HDA_CMD_4BIT(cad, nid, 0x5, idx & 0xffff), cad);
+	sendCommand(HDA_CMD_4BIT(cad, nid, 0x4, nv & 0xffff), cad);
+}
+
+/*
+ * x3i: Linux alc256_init() for ALC236/ALC256 (patch_realtek.c v6.14), headphone part.  alc256_shutup() (Windows/Linux
+ * at shutdown) sets coef 0x46 bits 13:12, which silences the headphone amp; macOS never clears them.  With a headphone
+ * present: HP power low, pin out, unmute, HP power high; always: coef 0x46 bits 13:12 = 0, coefex 0x53/0x02 bit 15
+ * pulse.  mLock held.
+ */
+void VoodooHDADevice::rtkHpInit(Codec *codec, nid_t hp, bool present)
+{
+	nid_t cad = codec->cad;
+	if (present) {
+		/* x3k: Linux alc_headset_mode_default() for 0x10ec0236/0256 (headphone, no mic): direct-drive HP amp
+		 * settings and "HP amp under verb control" (coefex 0x57/0x05 bit 14 = 0), then alc_hp_enable_unmute() */
+		rtkCoefUpdate(cad, 0x20, 0x1b, 0xffff, 0x0e4b);
+		rtkCoefUpdate(cad, 0x20, 0x45, 0xffff, 0xc089);
+		IOSleep(50);
+		rtkCoefUpdate(cad, 0x20, 0x45, 0xffff, 0xc489);
+		rtkCoefUpdate(cad, 0x57, 0x03, 0xffff, 0x0da3);
+		rtkCoefUpdate(cad, 0x20, 0x49, 0xffff, 0x0049);
+		rtkCoefUpdate(cad, 0x57, 0x05, 1U << 14, 0);
+		rtkCoefUpdate(cad, 0x20, 0x06, 0xffff, 0x6100);
+	} else {
+		/* x3k: Linux alc_headset_mode_unplugged() for 0x10ec0236/0256 */
+		rtkCoefUpdate(cad, 0x20, 0x1b, 0xffff, 0x0c4b);
+		rtkCoefUpdate(cad, 0x20, 0x45, 0xffff, 0xd089);
+		rtkCoefUpdate(cad, 0x20, 0x06, 0xffff, 0x6104);
+		rtkCoefUpdate(cad, 0x57, 0x03, 0xffff, 0x09a3);
+		rtkCoefUpdate(cad, 0x57, 0x05, 1U << 14, 0);
+	}
+	if (present) {
+		IOSleep(2);
+		rtkCoefUpdate(cad, 0x57, 0x04, 0x0007, 0x1);	/* low power */
+		IOSleep(10);
+		sendCommand(HDA_CMD_4BIT(cad, hp, 0x3, 0xb000), cad);	/* out amp unmute L+R, gain 0 (ALC HP: no gain steps) */
+		IOSleep(10);
+		rtkCoefUpdate(cad, 0x57, 0x04, 0x0007, 0x4);	/* high power */
+	}
+	rtkCoefUpdate(cad, 0x20, 0x46, 3U << 12, 0);
+	rtkCoefUpdate(cad, 0x53, 0x02, 0x8000, 0x8000);	/* clear bit (Linux: set then clear) */
+	rtkCoefUpdate(cad, 0x53, 0x02, 0x8000, 0);
+	mRtkHpInits++;
+}
+
+void VoodooHDADevice::analogJackPoll()
+{
+	char buf[1024];
+	int len = 0;
+	for (int c = 0; c < HDAC_CODEC_MAX; c++) {
+		Codec *codec = mCodecs[c];
+		if (!codec || codec->vendorId == INTEL_VENDORID)
+			continue;
+		for (int f = 0; f < codec->numFuncGroups; f++) {
+			FunctionGroup *fg = &codec->funcGroups[f];
+			if (fg->nodeType != HDA_PARAM_FCT_GRP_TYPE_NODE_TYPE_AUDIO)
+				continue;
+			for (int nid = fg->startNode; nid < fg->endNode; nid++) {
+				Widget *w = widgetGet(fg, nid);
+				if (!w || !w->enable || w->type != HDA_PARAM_AUDIO_WIDGET_CAP_TYPE_PIN_COMPLEX)
+					continue;
+				UInt32 dev = HDA_CONFIG_DEFAULTCONF_DEVICE(w->pin.config);
+				if (dev != 1 && dev != 2)	/* Speaker, HP Out */
+					continue;
+				nid_t cad = codec->cad;
+				UInt32 sense = sendCommand(HDA_CMD_GET_PIN_SENSE(cad, nid), cad);
+				UInt32 ctl = sendCommand(HDA_CMD_12BIT(cad, nid, 0xf07, 0), cad);
+				UInt32 al = sendCommand(HDA_CMD_4BIT(cad, nid, 0xb, 0xa000), cad);
+				UInt32 ar = sendCommand(HDA_CMD_4BIT(cad, nid, 0xb, 0x8000), cad);
+				UInt32 eapd = sendCommand(HDA_CMD_12BIT(cad, nid, 0xf0c, 0), cad);
+				bool hp = dev == 2 && HDA_CONFIG_DEFAULTCONF_CONNECTIVITY(w->pin.config) == 0;
+				bool present = sense != HDAC_INVALID && (sense & (1U << 31));
+				bool rtk256 = codec->vendorId == 0x10ec && (codec->deviceId == 0x0236 || codec->deviceId == 0x0256);
+				if (hp && rtk256 && (!mRtkHpDone || present != mRtkHpLast)) {
+					/* x3i: ALC236/256 headphone init at the first poll, after a wake and on each plug/unplug */
+					rtkHpInit(codec, nid, present);
+					mRtkHpDone = true;
+					mRtkHpLast = present;
+					ctl = sendCommand(HDA_CMD_12BIT(cad, nid, 0xf07, 0), cad);
+					al = sendCommand(HDA_CMD_4BIT(cad, nid, 0xb, 0xa000), cad);
+				}
+				if (hp && present && ctl != HDAC_INVALID && (ctl & 0xc0) != 0xc0) {
+					sendCommand(HDA_CMD_SET_PIN_WIDGET_CTRL(cad, nid, (ctl | 0xc0) & 0xff), cad);
+					w->pin.ctrl = (ctl | 0xc0) & 0xff;
+				}
+				if (hp && present && HDA_PARAM_AUDIO_WIDGET_CAP_OUT_AMP(w->params.widgetCap) && al != HDAC_INVALID &&
+						(al & 0x80))
+					sendCommand(HDA_CMD_4BIT(cad, nid, 0x3, 0xb000 | (al & 0x7f)), cad);
+				/* x3i: what the pin is fed from: conn select index -> nid, that node's stream/channel (DAC) and amp */
+				UInt32 csel = sendCommand(HDA_CMD_12BIT(cad, nid, 0xf01, 0), cad);
+				int src = (csel != HDAC_INVALID && (int)(csel & 0xff) < w->nconns) ? w->conns[csel & 0xff] : -1;
+				UInt32 ssc = src > 0 ? sendCommand(HDA_CMD_12BIT(cad, src, 0xf06, 0), cad) : 0;
+				UInt32 sal = src > 0 ? sendCommand(HDA_CMD_4BIT(cad, src, 0xb, 0xa000), cad) : 0;
+				if (len < (int)sizeof(buf) - 130)
+					len += snprintf(buf + len, sizeof(buf) - len, "cad%d pin%d %s sense %08x ctl %x amp %x/%x eapd %x "
+							"src %d(sel %x) sc %x amp %x; ", (int)cad, nid, dev == 2 ? "HP" : "SPK", (unsigned)sense,
+							(unsigned)ctl, (unsigned)al, (unsigned)ar, (unsigned)eapd, src, (unsigned)csel,
+							(unsigned)ssc, (unsigned)sal);
+			}
+		}
+	}
+	for (int c = 0; c < HDAC_CODEC_MAX && len < (int)sizeof(buf) - 80; c++) {
+		Codec *codec = mCodecs[c];
+		if (codec && codec->vendorId == 0x10ec && (codec->deviceId == 0x0236 || codec->deviceId == 0x0256))
+			len += snprintf(buf + len, sizeof(buf) - len, "coef46 %x 57/4 %x 57/3 %x 57/5 %x 45 %x 1b %x 49 %x 06 %x hpinit %d",
+					(unsigned)rtkCoefRead(codec->cad, 0x20, 0x46), (unsigned)rtkCoefRead(codec->cad, 0x57, 0x04),
+					(unsigned)rtkCoefRead(codec->cad, 0x57, 0x03), (unsigned)rtkCoefRead(codec->cad, 0x57, 0x05),
+					(unsigned)rtkCoefRead(codec->cad, 0x20, 0x45), (unsigned)rtkCoefRead(codec->cad, 0x20, 0x1b),
+					(unsigned)rtkCoefRead(codec->cad, 0x20, 0x49), (unsigned)rtkCoefRead(codec->cad, 0x20, 0x06), mRtkHpInits);
+	}
+	setProperty("VoodooHDA-Analog", buf);
+}
+
+/*
+ * hdmi-audio x3e (vhda-lateprobe only): which Intel display-codec pins (nid 4..15) carry a sink, on any device entry
+ * (presence or ELD valid).  MTL/ARL: 9 pins (ports A, B, TC1..TC4 ... per Linux patch_i915_tgl_hdmi map
+ * {4,6,8,0xa,0xb,0xc,0xd,0xe,0xf}) but only 4 converters (3,5,7,9), so the stock parse gives converters to pins
+ * 4/6/8/10 and disables 11..15: a USB-C (TC2+) display on pin 11+ never got an engine.  Sets vendor verb 0x781 bit 0
+ * (all pins and converters visible) first, as setupIntelHdmi() does.  Caller holds mLock.  Result in mIntelSinkMask.
+ */
+UInt32 VoodooHDADevice::intelSinkScan(nid_t cad)
+{
+	UInt32 mask = 0;
+	int len = 0;
+	UInt32 v = sendCommand(HDA_CMD_12BIT(cad, 2, 0xF81, 0), cad);
+	if (v != HDAC_INVALID && !(v & 1U))
+		sendCommand(HDA_CMD_12BIT(cad, 2, 0x781, (v | 1U) & 255U), cad);
+	for (nid_t nid = 4; nid <= 15; nid++) {
+		UInt32 s = intelHdmiSensePin(cad, nid);
+		if (intelSinkPresent(s))
+			mask |= 1U << nid;
+		if (len < (int)sizeof(mIntelSinkText) - 24)
+			len += snprintf(mIntelSinkText + len, sizeof(mIntelSinkText) - len, " %d:%08x", (int)nid, (unsigned)s);
+	}
+	/* x3k: pin 4 (port A = the eDP, never a sink) keeps its association whenever any sink exists, so it takes the
+	 * first converter (3), which every idle pin selects by default; the sinks get converters nothing else selects.
+	 * This is the x3d layout in which the DELL played (pin 6 on converter 9). */
+	if (mask)
+		mask |= 1U << 4;
+	mIntelSinkMask = mask;
+	return mask & ~(1U << 4) ? mask : 0;
+}
+
+bool VoodooHDADevice::intelCodecProbed()
+{
+	for (int n = 0; n < HDAC_CODEC_MAX; n++)
+		if (mCodecs[n] && mCodecs[n]->vendorId == INTEL_VENDORID)
+			return true;
+	return false;
+}
+
+/*
+ * hdmi-audio x3, mode 3 (vhda-lateprobe=3): one more full link reset after start, the way a wake does it (suspend +
+ * resume: codecs to D3, controller reset, codecs restored), so a display codec powered after the boot-time scan
+ * announces itself in STATESTS as it does under Linux (display power held before the HDA reset).  Only when no stream
+ * runs; at most twice per boot.  Called from the timer (workloop), mLock not held.
+ */
+void VoodooHDADevice::relinkForLateCodec()
+{
+	/* Linux hda_intel_init_chip: codec wake override on (i915 audio component; here XeGfx's "xgAudioCodecWake") and,
+	 * on SKL-type Intel controllers, misc clock gating (PCI 0x48 CGCTL bit 6 MISCBDCGE) off around the link reset */
+	IOService *xe = NULL;
+	OSDictionary *match = IOService::serviceMatching("XeGfxResident");
+	if (match) {
+		xe = IOService::copyMatchingService(match);
+		match->release();
+	}
+	bool wake = xe && xe->callPlatformFunction("xgAudioCodecWake", false, (void *)1, NULL, NULL, NULL) == kIOReturnSuccess;
+	bool intel = (mDeviceId & 0xffff) == INTEL_VENDORID;
+	UInt32 cgctl = intel ? mPciNub->configRead32(0x48) : 0;
+
+	LOCK();
+	for (int i = 0; i < mNumChannels; i++) {
+		if (mChannels[i].flags & HDAC_CHN_RUNNING) {
+			UNLOCK();
+			if (wake)
+				xe->callPlatformFunction("xgAudioCodecWake", false, (void *)0, NULL, NULL, NULL);
+			if (xe)
+				xe->release();
+			if (!mRelinkSkipLogged)
+				IOLog("VoodooHDA HDMI: relink waits, channel %d is running (retried every 2 s)\n", i);
+			mRelinkSkipLogged = true;
+			return;
+		}
+	}
+	mRelinksLeft--;
+	for (int i = 0; i < mNumChannels; i++)
+		mChannels[i].flags |= HDAC_CHN_SUSPEND;
+	for (int codecNum = 0; codecNum < HDAC_CODEC_MAX; codecNum++) {
+		Codec *codec = mCodecs[codecNum];
+		if (!codec)
+			continue;
+		for (int fg = 0; fg < codec->numFuncGroups; fg++)
+			sendCommand(HDA_CMD_SET_POWER_STATE(codec->cad, codec->funcGroups[fg].nid, HDA_CMD_POWER_STATE_D3),
+					codec->cad);
+	}
+	if (intel)
+		mPciNub->configWrite32(0x48, cgctl & ~(1U << 6));
+	bool ok = resetController(false);
+	UInt16 before = readData16(HDAC_STATESTS);
+	UNLOCK();
+	if (!ok) {
+		errorMsg("VoodooHDA HDMI: relink: controller did not enter reset\n");
+		LOCK();
+		for (int i = 0; i < mNumChannels; i++)
+			mChannels[i].flags &= ~HDAC_CHN_SUSPEND;
+		UNLOCK();
+		if (intel)
+			mPciNub->configWrite32(0x48, cgctl);
+		if (wake)
+			xe->callPlatformFunction("xgAudioCodecWake", false, (void *)0, NULL, NULL, NULL);
+		if (xe)
+			xe->release();
+		return;
+	}
+	bool resumed = resume();
+	if (intel)
+		mPciNub->configWrite32(0x48, cgctl);
+	if (wake)
+		xe->callPlatformFunction("xgAudioCodecWake", false, (void *)0, NULL, NULL, NULL);
+	if (xe)
+		xe->release();
+	mRelinkAt = mRelinksLeft > 0 ? mLateProbeTicks - 45 : 0;	/* the next try 90 s later, if still needed */
+	mRelinkSkipLogged = false;
+	IOLog("VoodooHDA HDMI: relink %s (STATESTS before 0x%04x after 0x%04x, codec wake override %s, CGCTL 0x%08x, %d left)\n",
+			resumed ? "done" : "FAILED", (unsigned)before, (unsigned)readData16(HDAC_STATESTS),
+			wake ? "held" : (xe ? "refused (XeGfx A1 off?)" : "unavailable (no XeGfxResident)"), (unsigned)cgctl, mRelinksLeft);
+}
+
+/*
+ * hdmi-audio (opt-in, boot-arg vhda-lateprobe=1|2 or -vhdalateprobe; off by default).
+ * scanCodecs() reads STATESTS once, about a second into boot. On Meteor/Arrow Lake the
+ * Intel display codec (8086:281D, codec address 2) only answers once the display driver has
+ * powered the audio well and pulsed codec wake, which XeGfx does later, so it is never probed.
+ * Called from the timer (workloop thread, mLock not held): probe codecs that have signalled
+ * STATESTS since start (mode 2: also try address 2 directly), then create their engines.
+ * mChannels has room reserved at boot (audioBindAssociation) so live engines never see it move.
+ */
+void VoodooHDADevice::lateProbeCodecs()
+{
+	int oldNumChannels, n;
+	UInt16 stateStatus, mask;
+
+	LOCK();
+	stateStatus = readData16(HDAC_STATESTS);
+	mask = stateStatus & HDAC_STATESTS_SDIWAKE_MASK;
+	if (mLateProbeMode >= 2)
+		mask |= (1U << 2);
+	for (n = 0; n < HDAC_CODEC_MAX; n++)
+		if (mCodecs[n])
+			mask &= ~(1U << n);
+	if (!mask) {
+		UNLOCK();
+		return;
+	}
+	if (mChannelsCap - mNumChannels < 50) {
+		errorMsg("VoodooHDA HDMI: late probe: no channel room (%d of %d used)\n", mNumChannels, mChannelsCap);
+		mLateProbeTicks = 0;
+		UNLOCK();
+		return;
+	}
+	oldNumChannels = mNumChannels;
+	enableMsgBuffer(true);
+	mLateProbing = true;
+	for (n = 0; n < HDAC_CODEC_MAX; n++) {
+		if (!(mask & (1U << n)))
+			continue;
+		Codec *codec = (Codec *) allocMem(sizeof (*codec));
+		if (!codec)
+			continue;
+		bzero(codec, sizeof (*codec));
+		codec->cad = n;
+		codec->lateProbed = true;
+		mCodecs[n] = codec;
+		UInt32 id = sendCommand(HDA_CMD_GET_PARAMETER(n, 0, HDA_PARAM_VENDOR_ID), n);
+		if (id == HDAC_INVALID || id == 0) {
+			/* not there (mode 2 guess, or a stale bit): forget it, try again next tick */
+			mCodecs[n] = NULL;
+			freeMem(codec);
+			continue;
+		}
+		IOLog("VoodooHDA HDMI: late codec #%d (STATESTS 0x%04x) id 0x%08x, probing\n", n,
+				(unsigned)stateStatus, (unsigned)id);
+		if ((id >> 16) == INTEL_VENDORID) {
+			/* x3e: probe the display codec only once a display sink shows on one of its pins (XeGfx writes the
+			 * ELDs right after it powers the codec), at most 10 ticks late; the pins with a sink then get the
+			 * converters (widgetPinGetConfig) */
+			UInt32 sinks = intelSinkScan(n);
+			if (!sinks && mIntelDefer < 10) {
+				mIntelDefer++;
+				mCodecs[n] = NULL;
+				freeMem(codec);
+				continue;
+			}
+		}
+		/* clear only this codec's status bit, once it answers (a codec that signals before it
+		 * responds is retried on the next tick) */
+		writeData16(HDAC_STATESTS, (UInt16)(1U << n));
+		probeCodec(codec);
+		dumpMsg("Codec #%d: %s (vendor ID: %04x, device ID: %04x) [late]\n", codec->cad,
+				findCodecName(codec), codec->vendorId, codec->deviceId);
+		if (codec->vendorId == INTEL_VENDORID)
+			mLateProbeTicks = 0;	/* the display codec is what we were waiting for */
+	}
+	mLateProbing = false;
+	enableMsgBuffer(false);
+	UNLOCK();
+
+	for (n = oldNumChannels; n < mNumChannels; n++) {
+		Channel *channel = &mChannels[n];
+		if (!channel->pcmDevice || !channel->buffer || !channel->numBlocks) {
+			logMsg("VoodooHDA HDMI: late channel %d not usable, no engine\n", n);
+			mLateSkipped++;
+			continue;
+		}
+		if (!createAudioEngine(channel)) {
+			errorMsg("VoodooHDA HDMI: createAudioEngine for late channel %d failed\n", n);
+			mLateSkipped += 100;
+		}
+	}
+	IOLog("VoodooHDA HDMI: late probe done, channels %d -> %d, HDMI engines %d\n",
+			oldNumChannels, mNumChannels, mNumHDMIEngines);
 }
 
 void VoodooHDADevice::streamSetup(Channel *channel)

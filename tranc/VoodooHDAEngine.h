@@ -36,6 +36,11 @@ public:
 	const char *mPortName;
 	char mPortNameBuf[64];
 	UInt32 mPortType;
+	int mHeadsetHidden;	/* x3d: -1 = not a headset-mic engine, 0 shown, 1 hidden */
+	void setHeadsetHidden(bool hidden, bool notify);
+	bool mSoftVol;	/* x3f: software volume/mute (Intel HDMI/DP output) */
+	bool mSoftMuted;
+	float mSoftGain[2];
 
 	IOAudioSelectorControl *mSelControl;
 	

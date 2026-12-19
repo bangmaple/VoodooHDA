@@ -326,6 +326,7 @@ typedef struct _Codec {
 	FunctionGroup *funcGroups;
 	int	numFuncGroups;
 	nid_t intelVendorNid;	/* Intel display codec vendor widget, 0 if none */
+	bool lateProbed;	/* hdmi-audio: found by lateProbeCodecs() after start (vhda-lateprobe) */
 } Codec;
 
 /* ATI HDMI codec: vendor ID 0x1002 (all known ATI/AMD HDMI codec IDs) */
