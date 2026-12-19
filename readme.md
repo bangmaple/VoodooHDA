@@ -1,3 +1,5 @@
+> **Branch `hp-probook-4-g1i`:** HP ProBook 4 G1i changes (late HDMI codec probe, headphone/headset-mic level split, sleep fix, mic-mute LED). See [HP-PROBOOK.md](HP-PROBOOK.md).
+
 [![Version](https://img.shields.io/github/v/tag/CloverHackyColor/VoodooHDA?style=flat&label=Downloads)](https://github.com/CloverHackyColor/VoodooHDA/releases)
 
 VoodooHDA
