@@ -364,6 +364,13 @@ static bool vhdaHasHeadphones(const char *n)	/* x3g */
 	return false;
 }
 
+/* x3l: OSS mixer devices that belong to the playback side */
+static bool vhdaOssIsOutput(int n)
+{
+	return n == SOUND_MIXER_VOLUME || n == SOUND_MIXER_BASS || n == SOUND_MIXER_TREBLE || n == SOUND_MIXER_SYNTH ||
+		n == SOUND_MIXER_PCM || n == SOUND_MIXER_ALTPCM || n == SOUND_MIXER_OGAIN || n == SOUND_MIXER_PHONEOUT;
+}
+
 static bool vhdaHasSpeaker(const char *n)
 {
 	for (; n && *n; n++)
@@ -946,6 +953,10 @@ bool VoodooHDAEngine::createAudioControls()
 	}
 
 	idupper = mChannel->streamId << 16;
+	if (mDevice->mLateProbeMode && mDevice->mX3lFix) {
+		/* x3l: an unmute before any volume change restored 0 (fields start zeroed): start from the control's value */
+		oldOutVolumeLeft = oldOutVolumeRight = oldInputGain = mDevice->mMixerDefaults[initOssDev];
+	}
 
 	if (mChannel->funcGroup->audio.assocs[mChannel->assocNum].digital) {
 		/* hdmi-audio x3f (vhda-lateprobe only): Intel HDMI/DP pins have no amplifier, so the output gets a software
@@ -1186,7 +1197,14 @@ IOReturn VoodooHDAEngine::volumeChanged(IOAudioControl *volumeControl, SInt32 ol
 		}
 		// cue8chalk: this seems to be needed when pin configs aren't set properly
 		if (mEnableVolumeChangeFix) {
+			/* x3l: the analog output engine and the headset-mic input engine share ONE pcmDevice (createPcms pairs
+			 * the play and rec assocs), so this loop let the mic gain set the speaker/headphone level (and a mic
+			 * level of 0 muted the DAC and dropped EAPD).  Each engine now sets only its own direction's levels. */
+			bool split = mDevice->mLateProbeMode && mDevice->mX3lFix;
+			bool out = ossDev == SOUND_MIXER_VOLUME;
 			for (int n = 0; n < SOUND_MIXER_NRDEVICES; n++){
+				if (split && vhdaOssIsOutput(n) != out)
+					continue;
 				mDevice->audioCtlOssMixerSet(pcmDevice, n, newValue, newValue);
 			}
 		}
@@ -1226,9 +1244,14 @@ IOReturn VoodooHDAEngine::muteChanged(IOAudioControl *muteControl, SInt32 oldVal
     
 	PcmDevice *pcmDevice = mChannel->pcmDevice;
     
+	/* x3l: MuteFix zeroes SOUND_MIXER_PCM, the OUTPUT level, on the shared pcmDevice; for the headset-mic engine that
+	 * muted the speaker/headphone DAC (and unmute restored PCM to the mic gain).  The input engine mutes its own MIC. */
+	bool muteFix = mEnableMuteFix;
+	if (mDevice->mLateProbeMode && mDevice->mX3lFix && ossDev != SOUND_MIXER_VOLUME)
+		muteFix = false;
 	if (newValue) {
         // VertexBZ: Mute fix
-        if(mEnableMuteFix){
+        if(muteFix){
           mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_PCM, 0, 0);
         } else {
           mDevice->audioCtlOssMixerSet(pcmDevice, ossDev, 0, 0);
@@ -1239,7 +1262,7 @@ IOReturn VoodooHDAEngine::muteChanged(IOAudioControl *muteControl, SInt32 oldVal
 		}
 
         // VertexBZ: Mute fix
-        if(mEnableMuteFix){
+        if(muteFix){
             mDevice->audioCtlOssMixerSet(pcmDevice, SOUND_MIXER_PCM,
                                          (ossDev == SOUND_MIXER_VOLUME) ? oldOutVolumeLeft : oldInputGain,
                                          (ossDev == SOUND_MIXER_VOLUME) ? oldOutVolumeRight: oldInputGain);

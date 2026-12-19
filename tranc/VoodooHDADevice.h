@@ -463,6 +463,13 @@ public:
 	int mChannelsCap;	/* mChannels capacity when mLateProbeMode != 0 (no realloc after start) */
 	bool mLateProbing;	/* inside lateProbeCodecs() */
 	bool mStarted;	/* initHardware() has created the boot-time engines */
+	/* kext-audit 20261216 (x3k-a1): sleep quiesce for the poll timer. vhda-sleepfix=0 restores x3k behaviour. */
+	volatile bool mHwSuspended;	/* suspend() done, resume() not yet: no codec verbs, timer not re-armed */
+	bool mSleepFix;	/* default on */
+	UInt32 mPollTick;	/* 10 s poll counter (diag publish throttle) */
+	void armPollTimer(UInt32 ms);
+	/* x3l: per-direction OSS levels (the analog output and headset-mic engines share one pcmDevice); vhda-x3l=0 = x3k */
+	bool mX3lFix;
 	void lateProbeCodecs();
 	/* hdmi-audio x3: device-entry select, mode 3 relink, wake re-arm (all only with vhda-lateprobe) */
 	int mRelinksLeft;
