@@ -225,6 +225,17 @@ bool VoodooHDADevice::init(OSDictionary *dict)
 	bzero(mSlotActRet, sizeof(mSlotActRet));
 	mRelinkAt = 135;	/* 30 s into the 5 min window */
 	mRelinkSkipLogged = false;
+	mHwSuspended = false;
+	mSleepFix = true;
+	mPollTick = 0;
+	mX3lFix = true;
+	boot_arg = 1;
+	if (PE_parse_boot_argn("vhda-x3l", &boot_arg, sizeof boot_arg) && boot_arg == 0)
+		mX3lFix = false;
+	boot_arg = 1;
+	if (PE_parse_boot_argn("vhda-sleepfix", &boot_arg, sizeof boot_arg) && boot_arg == 0)
+		mSleepFix = false;
+	boot_arg = 0;
 	if (PE_parse_boot_argn("vhda-lateprobe", &boot_arg, sizeof boot_arg))
 		mLateProbeMode = (boot_arg > 3U) ? 3U : boot_arg;
 	else if (PE_parse_boot_argn("-vhdalateprobe", &boot_arg, sizeof boot_arg))
@@ -1171,6 +1182,13 @@ bool VoodooHDADevice::suspend()
 		//logMsg("VoodooHDADevice[%p]::suspend\n", this);
 
 	LOCK();
+	if (mSleepFix) {
+		/* kext-audit x3k-a1: the 10 s poll timer runs on our own workloop and kept sending ~250 codec verbs per
+		 * tick to the reset controller during sleep (each verb then busy-waits up to 20 ms in sendCommands) */
+		mHwSuspended = true;
+		if (mTimerSource)
+			mTimerSource->cancelTimeout();
+	}
 		//Slice - trace PCI
 /*	for (int i=0; i<0xff; i+=16) {
 		for(int j=0; j<15; j+=4)
@@ -1201,6 +1219,8 @@ bool VoodooHDADevice::suspend()
 //	logMsg("Resetting controller...\n");
 	if (!resetController(false)) {
 		errorMsg("error: resetController failed\n");
+		if (mSleepFix)
+			UNLOCK();	/* kext-audit: stock returned with mLock held */
 		return false;
 	}
 
@@ -1320,6 +1340,12 @@ bool VoodooHDADevice::resume()
 		mLateProbeTicks = 30;
 		IOLog("VoodooHDA HDMI: resume: STATESTS 0x%04x, late probe re-armed for 60 s\n",
 				(unsigned)readData16(HDAC_STATESTS));
+	}
+	if (mSleepFix && mHwSuspended) {
+		mHwSuspended = false;
+		mPollTick = 0;	/* publish the diag state on the first tick after wake */
+		if (mTimerSource && mTimerSource->isEnabled())
+			armPollTimer(2000);
 	}
 
 	UNLOCK();
@@ -2122,6 +2148,15 @@ void VoodooHDADevice::sendCommands(CommandList *commands, nid_t cad)
 
 	if (!mCodecs[cad] || !commands || (commands->numCommands < 1))
 		return;
+	UInt32 gctl;
+	if (mSleepFix && mHwSuspended && ((gctl = readData32(HDAC_GCTL)) == 0xffffffffU || !(gctl & HDAC_GCTL_CRST))) {
+		/* x3l (sleepfix): between suspend() and resume() the link is in reset (or the controller in D3, reads all
+		 * ones); a verb would busy-wait up to 20 ms with mLock held */
+		for (int i = 0; i < commands->numCommands; i++)
+			if (commands->responses)
+				commands->responses[i] = HDAC_INVALID;
+		return;
+	}
 
 	codec = mCodecs[cad];
 	codec->commands = commands;
@@ -2857,6 +2892,9 @@ void VoodooHDADevice::timeoutOccurred(OSObject *owner, IOTimerEventSource *sourc
     device->logMsg("total interrupts: %lld (%lld channel interrupts)\n", device->mTotalInt,
 			device->mTotalChanInt);
 
+	if (device->mSleepFix && device->mHwSuspended)
+		return;	/* kext-audit: asleep; resume() re-arms */
+
 	if (device->mLateProbeTicks > 0) {
 		device->mLateProbeTicks--;
 		/* hdmi-audio x3, mode 3: if the display codec has not shown up 30 s / 2 min after start, reset the link
@@ -2868,12 +2906,33 @@ void VoodooHDADevice::timeoutOccurred(OSObject *owner, IOTimerEventSource *sourc
 	}
 
 	device->lock(__FUNCTION__);
+	if (device->mSleepFix && device->mHwSuspended) {	/* suspend() ran while we waited for mLock */
+		device->unlock(__FUNCTION__);
+		return;
+	}
 	device->intelHdmiPollPresence();
 	device->unlock(__FUNCTION__);
 	if (device->mLateProbeMode)
 		device->headsetMicPoll();	/* x3d: the combo-jack mic is visible only with a headset plugged */
 
-	source->setTimeoutMS(device->mLateProbeTicks > 0 ? 2000 : 10000);
+	device->mPollTick++;
+	if (device->mSleepFix && device->mHwSuspended)
+		return;
+	if (device->mSleepFix)
+		device->armPollTimer(device->mLateProbeTicks > 0 ? 2000 : 10000);
+	else
+		source->setTimeoutMS(device->mLateProbeTicks > 0 ? 2000 : 10000);
+}
+
+/* kext-audit x3k-a1: re-arm with leeway (20 %) so the kernel can coalesce the poll with other wakeups */
+void VoodooHDADevice::armPollTimer(UInt32 ms)
+{
+	if (!mTimerSource)
+		return;
+	AbsoluteTime interval, leeway;
+	nanoseconds_to_absolutetime((UInt64)ms * 1000000ULL, &interval);
+	nanoseconds_to_absolutetime((UInt64)ms * 200000ULL, &leeway);
+	mTimerSource->setTimeout(kIOTimeOptionsWithLeeway, interval, leeway);
 }
 
 /********************************************************************************************/
@@ -3512,7 +3571,9 @@ void VoodooHDADevice::intelHdmiPollPresence()
 	}
 	if (mLateProbeMode)
 		intelUnshareAll();	/* x3i: idle pins must not sit on an active output's converter, before any stream */
-	if (mLateProbeMode)
+	/* kext-audit x3k-a2: the ioreg diag readout (~150 verbs) once a minute instead of every tick; always during
+	 * the late-probe window and on the first tick after start/wake */
+	if (mLateProbeMode && (!mSleepFix || mLateProbeTicks > 0 || (mPollTick % 6) == 0))
 		intelHdmiPublishState();
 }
 
@@ -3795,6 +3856,10 @@ void VoodooHDADevice::headsetMicPoll()
 	int n = 0;
 
 	LOCK();
+	if (mSleepFix && mHwSuspended) {
+		UNLOCK();
+		return;
+	}
 	for (int i = 0; i < mNumChannels && n < 8; i++) {
 		nid_t pin = headsetMicPin(&mChannels[i]);
 		if (pin == (nid_t)-1)
