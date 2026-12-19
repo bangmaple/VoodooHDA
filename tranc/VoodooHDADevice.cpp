@@ -235,6 +235,16 @@ bool VoodooHDADevice::init(OSDictionary *dict)
 	boot_arg = 1;
 	if (PE_parse_boot_argn("vhda-sleepfix", &boot_arg, sizeof boot_arg) && boot_arg == 0)
 		mSleepFix = false;
+	mMicLedAllowed = true;	/* micmute-led x3m: vhda-micled=0 = the LED action is refused, no LED verb is ever sent */
+	mMicLedDirty = false;
+	mMicLedMode = mMicLedState = 0;
+	mMicLedSets = 0;
+	bzero(mMicLedSaved, sizeof(mMicLedSaved));
+	bzero(mMicLedOrig, sizeof(mMicLedOrig));
+	bzero(mMicLedReply, sizeof(mMicLedReply));
+	boot_arg = 1;
+	if (PE_parse_boot_argn("vhda-micled", &boot_arg, sizeof boot_arg) && boot_arg == 0)
+		mMicLedAllowed = false;
 	boot_arg = 0;
 	if (PE_parse_boot_argn("vhda-lateprobe", &boot_arg, sizeof boot_arg))
 		mLateProbeMode = (boot_arg > 3U) ? 3U : boot_arg;
@@ -1334,6 +1344,8 @@ bool VoodooHDADevice::resume()
 
 	mRelinkAt = 0;	/* a wake was a link reset already; relinkForLateCodec() sets its own next point */
 	mRtkHpDone = false;	/* x3i: redo the ALC236 headphone init after the codec reset */
+	if (mMicLedMode)
+		mMicLedDirty = true;	/* micmute-led x3m: the codec reset cleared the LED; the poll timer re-applies it */
 	if (mLateProbeMode && !intelCodecProbed() && mLateProbeTicks < 30) {
 		/* hdmi-audio x3: a wake (or a relink) is a full link reset with the display audio powered, which is when
 		 * the Intel display codec announces itself on Linux; look for it again for 60 s */
@@ -1665,6 +1677,38 @@ IOReturn VoodooHDADevice::handleAction(OSObject *owner, void *arg0, void *arg1, 
 		return kIOReturnBadArgument;
 
 	//device->logMsg("VoodooHDADevice[%p]::handleAction(0x%lx, %p, %p)\n", owner, action, outSize, outData);
+
+	if ((action & 0xffff0000U) == kVoodooHDAActionMicLed) {	/* micmute-led x3m */
+		UInt8 mode = (action >> 8) & 0xff, st = action & 0xff;
+		*outSize = 0;
+		*outData = NULL;
+		if (!device->mMicLedAllowed)
+			return kIOReturnNotPermitted;
+		if (mode > 5 || (st > 2))
+			return kIOReturnBadArgument;
+		device->lock(__FUNCTION__);
+		bool asleep = device->mSleepFix && device->mHwSuspended;
+		if (st != 2) {
+			if (device->mMicLedMode && device->mMicLedMode != mode && !asleep)
+				device->micLedRestore(device->mMicLedMode);
+			device->mMicLedMode = mode;
+			device->mMicLedState = st;
+			device->mMicLedDirty = mode && (asleep || !device->micLedWrite(mode, st));
+			device->mMicLedSets++;
+		}
+		if (!asleep)
+			device->micLedReadback();
+		device->unlock(__FUNCTION__);
+		char buf[128];
+		snprintf(buf, sizeof buf, "mode %u state %u gpio %06x pin1a %02x coef35 %04x sets %d dirty %d",
+				(unsigned)device->mMicLedReply[0], (unsigned)device->mMicLedReply[1], (unsigned)device->mMicLedReply[2],
+				(unsigned)device->mMicLedReply[3], (unsigned)device->mMicLedReply[4], device->mMicLedSets,
+				(int)device->mMicLedDirty);
+		device->setProperty("VoodooHDA-MicLED", buf);
+		*outSize = sizeof(device->mMicLedReply);
+		*outData = device->mMicLedReply;
+		return kIOReturnSuccess;
+	}
 
 	if((action & 0xFF)  == kVoodooHDAActionSetMixer) {
 		 //Команда от PrefPanel
@@ -2911,6 +2955,8 @@ void VoodooHDADevice::timeoutOccurred(OSObject *owner, IOTimerEventSource *sourc
 		return;
 	}
 	device->intelHdmiPollPresence();
+	if (device->mMicLedDirty && device->mMicLedMode)	/* micmute-led x3m: after a wake */
+		device->mMicLedDirty = !device->micLedWrite(device->mMicLedMode, device->mMicLedState);
 	device->unlock(__FUNCTION__);
 	if (device->mLateProbeMode)
 		device->headsetMicPoll();	/* x3d: the combo-jack mic is visible only with a headset plugged */
@@ -3944,6 +3990,122 @@ void VoodooHDADevice::rtkHpInit(Codec *codec, nid_t hp, bool present)
 	rtkCoefUpdate(cad, 0x53, 0x02, 0x8000, 0x8000);	/* clear bit (Linux: set then clear) */
 	rtkCoefUpdate(cad, 0x53, 0x02, 0x8000, 0);
 	mRtkHpInits++;
+}
+
+/*
+ * micmute-led x3m: the HP mic-mute LED hangs off the Realtek codec.  hpfnkeysd sets it from the mute state of the
+ * default input device (the internal mic is the Intel DMIC, not on this codec).  Modes are the Linux patch_realtek.c
+ * (sound/hda/codecs/realtek/alc269.c) ALC236 HP fixups:
+ *   1 GPIO0 high = on   ALC236_FIXUP_HP_GPIO_LED (alc_fixup_hp_gpio_led(codec, action, 0x02, 0x01))
+ *   2 GPIO0 low = on    ALC236_FIXUP_HP_MUTE_LED_MICMUTE_GPIO (micmute_led_polarity = 1)
+ *   3 pin 0x1a VREF80   ALC236_FIXUP_HP_MUTE_LED_MICMUTE_VREF (alc236_fixup_hp_micmute_led_vref, off = Hi-Z)
+ *   4 coef 0x35 [3:2]   ALC236_FIXUP_HP_MUTE_LED (alc236_fixup_hp_coef_micmute_led: on 2, off 1)
+ *   5 = 4 inverted      ALC236_FIXUP_HP_MUTE_LED_MICMUTE_COEF_INV
+ * The first write of a mechanism saves the register; switching modes puts it back.  mLock held.
+ */
+Codec *VoodooHDADevice::micLedCodec(nid_t *afg)
+{
+	for (int c = 0; c < HDAC_CODEC_MAX; c++) {
+		Codec *codec = mCodecs[c];
+		if (!codec || codec->vendorId != 0x10ec)
+			continue;
+		for (int f = 0; f < codec->numFuncGroups; f++)
+			if (codec->funcGroups[f].nodeType == HDA_PARAM_FCT_GRP_TYPE_NODE_TYPE_AUDIO) {
+				*afg = codec->funcGroups[f].nid;
+				return codec;
+			}
+	}
+	return NULL;
+}
+
+bool VoodooHDADevice::micLedWrite(UInt8 mode, bool on)
+{
+	nid_t afg;
+	Codec *codec = micLedCodec(&afg);
+	if (!codec)
+		return false;
+	nid_t cad = codec->cad;
+	if (mode == 1 || mode == 2) {
+		UInt32 mask = sendCommand(HDA_CMD_12BIT(cad, afg, 0xf16, 0), cad);
+		UInt32 dir = sendCommand(HDA_CMD_12BIT(cad, afg, 0xf17, 0), cad);
+		UInt32 data = sendCommand(HDA_CMD_12BIT(cad, afg, 0xf15, 0), cad);
+		if (mask == HDAC_INVALID || dir == HDAC_INVALID || data == HDAC_INVALID)
+			return false;
+		if (!mMicLedSaved[1]) {
+			mMicLedOrig[1] = ((mask & 0xff) << 16) | ((dir & 0xff) << 8) | (data & 0xff);
+			mMicLedSaved[1] = true;
+		}
+		bool high = (mode == 1) ? on : !on;
+		data = high ? (data | 1U) : (data & ~1U);
+		sendCommand(HDA_CMD_12BIT(cad, afg, 0x716, (mask | 1U) & 0xff), cad);	/* Linux alc_write_gpio() order */
+		sendCommand(HDA_CMD_12BIT(cad, afg, 0x717, (dir | 1U) & 0xff), cad);
+		sendCommand(HDA_CMD_12BIT(cad, afg, 0x715, data & 0xff), cad);
+		return true;
+	}
+	if (mode == 3) {
+		UInt32 ctl = sendCommand(HDA_CMD_12BIT(cad, 0x1a, 0xf07, 0), cad);
+		if (ctl == HDAC_INVALID)
+			return false;
+		if (!mMicLedSaved[3]) {
+			mMicLedOrig[3] = ctl & 0xff;
+			mMicLedSaved[3] = true;
+		}
+		ctl = (ctl & 0xf8U) | (on ? 0x04U : 0x00U);	/* AC_PINCTL_VREF_80 / AC_PINCTL_VREF_HIZ */
+		sendCommand(HDA_CMD_SET_PIN_WIDGET_CTRL(cad, 0x1a, ctl & 0xff), cad);
+		return true;
+	}
+	if (mode == 4 || mode == 5) {
+		UInt32 v = rtkCoefRead(cad, 0x20, 0x35);
+		if (v == HDAC_INVALID)
+			return false;
+		if (!mMicLedSaved[4]) {
+			mMicLedOrig[4] = v & 0xffff;
+			mMicLedSaved[4] = true;
+		}
+		bool lit = (mode == 4) ? on : !on;
+		rtkCoefUpdate(cad, 0x20, 0x35, 3U << 2, lit ? 2U << 2 : 1U << 2);
+		return true;
+	}
+	return false;
+}
+
+void VoodooHDADevice::micLedRestore(UInt8 mode)
+{
+	nid_t afg;
+	Codec *codec = micLedCodec(&afg);
+	if (!codec)
+		return;
+	nid_t cad = codec->cad;
+	if ((mode == 1 || mode == 2) && mMicLedSaved[1]) {
+		UInt32 o = mMicLedOrig[1];
+		sendCommand(HDA_CMD_12BIT(cad, afg, 0x715, o & 0xff), cad);
+		sendCommand(HDA_CMD_12BIT(cad, afg, 0x717, (o >> 8) & 0xff), cad);
+		sendCommand(HDA_CMD_12BIT(cad, afg, 0x716, (o >> 16) & 0xff), cad);
+	} else if (mode == 3 && mMicLedSaved[3]) {
+		sendCommand(HDA_CMD_SET_PIN_WIDGET_CTRL(cad, 0x1a, mMicLedOrig[3] & 0xff), cad);
+	} else if ((mode == 4 || mode == 5) && mMicLedSaved[4]) {
+		rtkCoefUpdate(cad, 0x20, 0x35, 3U << 2, mMicLedOrig[4]);
+	}
+}
+
+void VoodooHDADevice::micLedReadback()
+{
+	nid_t afg;
+	Codec *codec = micLedCodec(&afg);
+	mMicLedReply[0] = mMicLedMode;
+	mMicLedReply[1] = mMicLedState;
+	mMicLedReply[5] = (UInt32)mMicLedSets;
+	if (!codec) {
+		mMicLedReply[2] = mMicLedReply[3] = mMicLedReply[4] = HDAC_INVALID;
+		return;
+	}
+	nid_t cad = codec->cad;
+	UInt32 mask = sendCommand(HDA_CMD_12BIT(cad, afg, 0xf16, 0), cad);
+	UInt32 dir = sendCommand(HDA_CMD_12BIT(cad, afg, 0xf17, 0), cad);
+	UInt32 data = sendCommand(HDA_CMD_12BIT(cad, afg, 0xf15, 0), cad);
+	mMicLedReply[2] = ((mask & 0xff) << 16) | ((dir & 0xff) << 8) | (data & 0xff);
+	mMicLedReply[3] = sendCommand(HDA_CMD_12BIT(cad, 0x1a, 0xf07, 0), cad);
+	mMicLedReply[4] = rtkCoefRead(cad, 0x20, 0x35);
 }
 
 void VoodooHDADevice::analogJackPoll()

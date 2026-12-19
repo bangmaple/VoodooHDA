@@ -496,6 +496,17 @@ public:
 	void rtkHpInit(Codec *codec, nid_t hp, bool present);
 	bool mRtkHpDone, mRtkHpLast;
 	int mRtkHpInits;
+	/* micmute-led x3m: HP mic-mute LED on the Realtek codec, set from userland (vhda-micled=0 = off) */
+	bool mMicLedAllowed, mMicLedDirty;
+	UInt8 mMicLedMode, mMicLedState;
+	int mMicLedSets;
+	bool mMicLedSaved[6];
+	UInt32 mMicLedOrig[6];
+	UInt32 mMicLedReply[6];
+	Codec *micLedCodec(nid_t *afg);
+	bool micLedWrite(UInt8 mode, bool on);
+	void micLedRestore(UInt8 mode);
+	void micLedReadback();
 	void intelUnshareConverter(Channel *channel, nid_t pin, int ourIdx);
 	UInt32 mSlotActRet[16];	/* x3c: last activateAudioEngine() result per HDMI slot (0 = ok or never tried) */
 	/* x3c: an Intel display-codec sink is there when the pin reports presence (bit 31) or ELD valid (bit 30) */

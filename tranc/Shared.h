@@ -14,6 +14,11 @@ enum {
 	kVoodooHDAActionTest = 0x1000
 };
 
+/* micmute-led x3m: action = kVoodooHDAActionMicLed | mode << 8 | state (0 off, 1 on, 2 read only;
+ * never 0x60-0x7f: older VoodooHDA would take the low byte as SetMath);
+ * reply UInt32[6] = mode, state, GPIO mask<<16|dir<<8|data, pin 0x1a ctl, coef 0x35, sets */
+#define kVoodooHDAActionMicLed 0x4d4c0000U
+
 enum {
 	kVoodooHDAMemoryMessageBuffer = 0x2000,
 	kVoodooHDAMemoryPinDump,
