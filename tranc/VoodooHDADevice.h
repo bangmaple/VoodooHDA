@@ -456,6 +456,43 @@ public:
   void intelHdmiPollPresence();
   void intelHdmiPrepareStream(Channel *channel);
   void intelHdmiFinishStream(Channel *channel);
+	/* hdmi-audio: opt-in late codec probe (boot-arg vhda-lateprobe=1|2 or -vhdalateprobe).
+	 * 0 (default) = behaviour of the stock 3.7.0 build. */
+	UInt32 mLateProbeMode;
+	int mLateProbeTicks;	/* timer ticks left in the probe window */
+	int mChannelsCap;	/* mChannels capacity when mLateProbeMode != 0 (no realloc after start) */
+	bool mLateProbing;	/* inside lateProbeCodecs() */
+	bool mStarted;	/* initHardware() has created the boot-time engines */
+	void lateProbeCodecs();
+	/* hdmi-audio x3: device-entry select, mode 3 relink, wake re-arm (all only with vhda-lateprobe) */
+	int mRelinksLeft;
+	int mRelinkAt;	/* mode 3: relink once mLateProbeTicks <= this (0 = no) */
+	bool mRelinkSkipLogged;
+	UInt32 intelHdmiSensePin(nid_t cad, nid_t pin);
+	bool intelCodecProbed();
+	void relinkForLateCodec();
+	int mLateSkipped;	/* x3b: late channels without an engine (+100 per createAudioEngine failure) */
+	void intelHdmiNameEngine(HDMIEngineSlot *slot, Widget *widget);
+	void intelHdmiPublishState();
+	nid_t headsetMicPin(Channel *channel);	/* x3d */
+	void headsetMicPoll();	/* x3d */
+	UInt32 mIntelSinkMask;	/* x3e: Intel display-codec pins with a sink at late probe */
+	int mIntelDefer;
+	char mIntelSinkText[160];
+	UInt32 intelSinkScan(nid_t cad);
+	int mUnshareMoved;	/* x3h */
+	int mChanStarts[64];	/* x3j diag: channelStart() calls per channel */
+	void analogJackPoll();
+	void intelUnshareAll();	/* x3i */
+	UInt32 rtkCoefRead(nid_t cad, nid_t nid, UInt32 idx);
+	void rtkCoefUpdate(nid_t cad, nid_t nid, UInt32 idx, UInt32 mask, UInt32 val);
+	void rtkHpInit(Codec *codec, nid_t hp, bool present);
+	bool mRtkHpDone, mRtkHpLast;
+	int mRtkHpInits;
+	void intelUnshareConverter(Channel *channel, nid_t pin, int ourIdx);
+	UInt32 mSlotActRet[16];	/* x3c: last activateAudioEngine() result per HDMI slot (0 = ok or never tried) */
+	/* x3c: an Intel display-codec sink is there when the pin reports presence (bit 31) or ELD valid (bit 30) */
+	static bool intelSinkPresent(UInt32 s) { return s != 0xffffffffU && (s & 0xc0000000U) != 0; }
 	void* mNotificationObj;
 	void* installVoodooHDAMatchedNotificationHandlers(void);
 	void uninstallVoodooHDAMatchedNotificationHandlers(void* obj);

@@ -355,6 +355,38 @@ int VoodooHDAEngine::getActiveOssDev()
 	return ossDev;
 }
 */
+/* hdmi-audio x3c: "Speaker" anywhere in the port name (strstr is not a public kext KPI) */
+static bool vhdaHasHeadphones(const char *n)	/* x3g */
+{
+	for (; n && *n; n++)
+		if (!strncmp(n, "Headphones", 10))
+			return true;
+	return false;
+}
+
+static bool vhdaHasSpeaker(const char *n)
+{
+	for (; n && *n; n++)
+		if (!strncmp(n, "Speaker", 7))
+			return true;
+	return false;
+}
+
+/* hdmi-audio x3d: CoreAudio's kAudioDevicePropertyIsHidden comes from IOAudioEngineIsHidden */
+void VoodooHDAEngine::setHeadsetHidden(bool hidden, bool notify)
+{
+	if (mHeadsetHidden == (int)hidden)
+		return;
+	if (notify && mHeadsetHidden < 0)	/* not a headset-mic engine */
+		return;
+	mHeadsetHidden = hidden ? 1 : 0;
+	if (notify)
+		beginConfigurationChange();
+	setProperty(kIOAudioEngineIsHiddenKey, hidden);
+	if (notify)
+		completeConfigurationChange();
+}
+
 bool VoodooHDAEngine::initHardware(IOService *provider)
 {
 	bool result = false;
@@ -370,6 +402,29 @@ bool VoodooHDAEngine::initHardware(IOService *provider)
 
 	mVerbose = mDevice->mVerbose;
 	getPortName();
+	/* hdmi-audio x3c (vhda-lateprobe only): the analog speaker engine is "Internal Macbook Speaker" */
+	if (mDevice->mLateProbeMode && mPortName && getEngineDirection() == kIOAudioStreamDirectionOutput &&
+			mChannel->funcGroup && mChannel->funcGroup->codec &&
+			mChannel->funcGroup->codec->vendorId != 0x8086 && vhdaHasSpeaker(mPortName))
+		mPortName = "Internal Macbook Speaker";
+	/* x3g: the analog headphone output is "External Macbook Headphone" (when it is the engine's current pin) */
+	if (mDevice->mLateProbeMode && mPortName && getEngineDirection() == kIOAudioStreamDirectionOutput &&
+			mChannel->funcGroup && mChannel->funcGroup->codec &&
+			mChannel->funcGroup->codec->vendorId != 0x8086 && vhdaHasHeadphones(mPortName))
+		mPortName = "External Macbook Headphone";
+
+	/* hdmi-audio x3d (vhda-lateprobe only): the headset-jack mic engine starts hidden unless a headset is plugged */
+	mHeadsetHidden = -1;
+	if (mDevice->mLateProbeMode && getEngineDirection() == kIOAudioStreamDirectionInput) {
+		nid_t pin = mDevice->headsetMicPin(mChannel);
+		if (pin != (nid_t)-1 && mDevice->trylock(__FUNCTION__)) {
+			nid_t cad = mChannel->funcGroup->codec->cad;
+			UInt32 sense = mDevice->sendCommand(HDA_CMD_GET_PIN_SENSE(cad, pin), cad);
+			mDevice->unlock(__FUNCTION__);
+			mPortName = "Headset Microphone";
+			setHeadsetHidden(!(sense != 0xffffffffU && (sense & (1U << 31))), false);
+		}
+	}
 
 	logMsg("setDesc portName = %s\n", mPortName);
 	setDescription(mPortName);
@@ -861,6 +916,9 @@ IOReturn SelectorChanged(OSObject*, IOAudioControl*, SInt32, SInt32)
 }
 
 __attribute__((visibility("hidden")))
+/* x3f: 0..100 -> gain, -60 dB .. 0 dB in 0.6 dB steps (0 = silence); no libm in the kernel */
+const float gSoftVolTable[101] = { 0.000000f, 0.001072f, 0.001148f, 0.001230f, 0.001318f, 0.001413f, 0.001514f, 0.001622f, 0.001738f, 0.001862f, 0.001995f, 0.002138f, 0.002291f, 0.002455f, 0.002630f, 0.002818f, 0.003020f, 0.003236f, 0.003467f, 0.003715f, 0.003981f, 0.004266f, 0.004571f, 0.004898f, 0.005248f, 0.005623f, 0.006026f, 0.006457f, 0.006918f, 0.007413f, 0.007943f, 0.008511f, 0.009120f, 0.009772f, 0.010471f, 0.011220f, 0.012023f, 0.012882f, 0.013804f, 0.014791f, 0.015849f, 0.016982f, 0.018197f, 0.019498f, 0.020893f, 0.022387f, 0.023988f, 0.025704f, 0.027542f, 0.029512f, 0.031623f, 0.033884f, 0.036308f, 0.038905f, 0.041687f, 0.044668f, 0.047863f, 0.051286f, 0.054954f, 0.058884f, 0.063096f, 0.067608f, 0.072444f, 0.077625f, 0.083176f, 0.089125f, 0.095499f, 0.102329f, 0.109648f, 0.117490f, 0.125893f, 0.134896f, 0.144544f, 0.154882f, 0.165959f, 0.177828f, 0.190546f, 0.204174f, 0.218776f, 0.234423f, 0.251189f, 0.269153f, 0.288403f, 0.309030f, 0.331131f, 0.354813f, 0.380189f, 0.407380f, 0.436516f, 0.467735f, 0.501187f, 0.537032f, 0.575440f, 0.616595f, 0.660693f, 0.707946f, 0.758578f, 0.812831f, 0.870964f, 0.933254f, 1.000000f };
+
 bool VoodooHDAEngine::createAudioControls()
 {
 	bool			result = false;
@@ -890,6 +948,17 @@ bool VoodooHDAEngine::createAudioControls()
 	idupper = mChannel->streamId << 16;
 
 	if (mChannel->funcGroup->audio.assocs[mChannel->assocNum].digital) {
+		/* hdmi-audio x3f (vhda-lateprobe only): Intel HDMI/DP pins have no amplifier, so the output gets a software
+		 * volume (0..100 = -60..0 dB, applied in clipOutputSamples) and a software mute */
+		if (mDevice->mLateProbeMode && direction == kIOAudioStreamDirectionOutput && mChannel->funcGroup->codec &&
+				mChannel->funcGroup->codec->vendorId == 0x8086) {
+			mSoftVol = true;
+			mSoftMuted = false;
+			mSoftGain[0] = mSoftGain[1] = 1.0f;
+			minDb = -(60 << 16);
+			maxDb = 0;
+			goto createVolumeControls;
+		}
 		/*
 		 * Some digital pin complexes have mute control
 		 */
@@ -910,8 +979,9 @@ bool VoodooHDAEngine::createAudioControls()
 	}
 	
 	/* Create Volume controls */
+createVolumeControls:
 	/* Left channel */
-	control = IOAudioLevelControl::createVolumeControl(mDevice->mMixerDefaults[initOssDev],
+	control = IOAudioLevelControl::createVolumeControl(mSoftVol ? 100 : mDevice->mMixerDefaults[initOssDev],
 													   0,	
 													   100,	
 													   minDb,
@@ -930,7 +1000,7 @@ bool VoodooHDAEngine::createAudioControls()
     control->release();
     
 	/* Right channel */
-	control = IOAudioLevelControl::createVolumeControl(mDevice->mMixerDefaults[initOssDev],
+	control = IOAudioLevelControl::createVolumeControl(mSoftVol ? 100 : mDevice->mMixerDefaults[initOssDev],
 													   0,	
 													   100,	
 													   minDb,
@@ -994,6 +1064,12 @@ void VoodooHDAEngine::setPinName(UInt32 pinConfig, const char* name)
 	UInt32 previousPortType;
 	if (!name)
 		return;
+	if (mDevice && mDevice->mLateProbeMode && !strncmp(name, "Speaker", 7))
+		name = "Internal Macbook Speaker";	/* hdmi-audio x3c: user-requested name (vhda-lateprobe only) */
+	if (mDevice && mDevice->mLateProbeMode && !strncmp(name, "Headphones", 10))
+		name = "External Macbook Headphone";	/* x3g: user-requested name (vhda-lateprobe only) */
+	if (mDevice && mDevice->mLateProbeMode && mHeadsetHidden >= 0)
+		name = "Headset Microphone";	/* x3d: the combo-jack mic keeps one name */
 	previousPortType = mPortType;
 	mPortName = name;
 	mPortType = pinConfigToSelection(pinConfig);
@@ -1062,6 +1138,15 @@ IOReturn VoodooHDAEngine::volumeChanged(IOAudioControl *volumeControl, SInt32 ol
 	if(mVerbose >2)
 		errorMsg("VoodooHDAEngine[%p]::volumeChanged(%p, %ld, %ld)\n", this, volumeControl, (long int)oldValue, (long int)newValue);
 
+	if (volumeControl && mSoftVol) {
+		/* x3f: software volume for Intel HDMI/DP */
+		int v = newValue < 0 ? 0 : newValue > 100 ? 100 : (int)newValue;
+		if (volumeControl->getChannelID() == 1)
+			mSoftGain[0] = gSoftVolTable[v];
+		else if (volumeControl->getChannelID() == 2)
+			mSoftGain[1] = gSoftVolTable[v];
+		return kIOReturnSuccess;
+	}
 	if (volumeControl) {
 
 		int ossDev = ( getEngineDirection() == kIOAudioStreamDirectionOutput) ? SOUND_MIXER_VOLUME:
@@ -1130,6 +1215,12 @@ IOReturn VoodooHDAEngine::muteChanged(IOAudioControl *muteControl, SInt32 oldVal
 	if(mVerbose >2)
 		errorMsg("VoodooHDAEngine[%p]::outputMuteChanged(%p, %ld, %ld)\n", this, muteControl, (long int)oldValue, (long int)newValue);
     
+	if (mSoftVol) {	/* x3f: software mute for Intel HDMI/DP */
+		mSoftMuted = newValue != 0;
+		if (!mSoftMuted)	/* x3h: keep the pin's own output amp unmuted, as x3d's digital mute path did */
+			mDevice->audioCtlOssMixerSet(mChannel->pcmDevice, SOUND_MIXER_PCM, 100, 100);
+		return kIOReturnSuccess;
+	}
 	int ossDev = ( getEngineDirection() == kIOAudioStreamDirectionOutput) ? SOUND_MIXER_VOLUME:
 																			SOUND_MIXER_MIC;
     
