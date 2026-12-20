@@ -15,6 +15,25 @@ Full machine project (EFI, SSDTs, notes, other kexts): https://github.com/bangma
 | x3l | 1be16e71... | The speaker/headphone output and the headset mic shared one pcmDevice, so VolumeChangeFix/MuteFix let the headset-mic volume or mute clobber the DAC and pin levels (speaker and headphone both silent after switching outputs). Output engines now set only playback levels, input engines only capture levels (`vhda-x3l=0` restores x3k). Sleep: the 10 s poll timer stops in `suspend()`, verbs are refused while the link is in reset (`vhda-sleepfix=0` restores x3k). |
 | x3m | **51560e4744d955d59ed89d144be312b1cce458fd53e273172fed1d3588fc914a** (CFBundleVersion 3.7.3, the installed build) | Mic-mute key LED: user-client action `0x4d4c0000 \| mode<<8 \| state` with the five HP ALC236 LED wirings from Linux `alc269.c` (GPIO0 high/low, pin 0x1a VREF, coef 0x35 normal/inverted); re-applied after wake; readback in ioreg `VoodooHDA-MicLED`. Only the first Realtek audio function group is touched, and nothing is written until something calls the action. `vhda-micled=0` refuses every LED call. `hp/micledd.c` is the LaunchAgent that follows the default input device's mute and drives the LED. |
 
+## LE variant, 3.7.5d1 to d4 (installed in the auxiliary kernel collection)
+
+The BL build above compiles Apple's IOAudioFamily 740.1 into the kext, which makes the real IOAudioFamily in the system kernel
+collection fail with "class IOAudioControl is a duplicate" and keeps AppleUSBAudio from loading. The LE build uses the same
+sources without the embedded family and links the system IOAudioFamily (`hp/build-voodoohda-le.sh`, `hp/Info.plist.le`); it
+is installed through the auxiliary kernel collection (`/Library/Extensions`), not through OpenCore.
+
+| build | sha256 of `VoodooHDA` (LE) | what changed and why |
+|---|---|---|
+| x3n | (BL build, not published) | mixer index from the user client is bounds-checked (ported from WTLAudio) |
+| 3.7.5d1 | `40d9dfa6d33923f03086403b24c9a33a82d4387e1c37fac305471ccb0361031e` | LE link, AppleUSBAudio can load |
+| 3.7.5d2 | `fc1a1d246b97b44b196df2044a64c371f17af72fa20de0ea9283918d6bc9fc8e` | idle codec power management, runtime `debug.vhda_pm.*`, off by default |
+| 3.7.5d3 | `fd033ba3bfb002fdcc1a964d584c5ea03d3de4acba9be1915f61668206caf1d0` | late probe no longer guesses codec address 2 before XeGfx wakes the display codec (no more `TIMEOUT cad=2` at boot) |
+| 3.7.5d4 | `09e0cc48a3009a9a8f3f47a8bc8d56cca0ce830b5a0b31fe962c03202a627fba` | internal speaker loudness stage: plist `SpeakerGainHalfDB` (default 12 = +6 dB, 0 = off), 150 Hz high-pass, peak limiter |
+
+```
+OUT=/path/to/out bash hp/build-voodoohda-le.sh
+```
+
 ## Build (Command Line Tools only, no Xcode project)
 
 ```
