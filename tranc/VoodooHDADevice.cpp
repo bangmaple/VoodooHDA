@@ -3114,6 +3114,10 @@ int VoodooHDADevice::audioCtlOssMixerSet(PcmDevice *pcmDevice, UInt32 dev, UInt3
 	FunctionGroup *funcGroup = pcmDevice->funcGroup;
 	AudioControl *control;
 	UInt32 mask = 0;
+
+	/* WTLAudio: dev comes from the user client (0-255); left/right have SOUND_MIXER_NRDEVICES slots */
+	if (dev >= SOUND_MIXER_NRDEVICES)
+		return -1;
 	
 	LOCK();
 	
@@ -5231,7 +5235,7 @@ void VoodooHDADevice::updatePrefPanelMemoryBuf(void)
 void VoodooHDADevice::changeSliderValue(UInt8 tabNum, UInt8 sliderNum, UInt8 newValue)
 {
 	//logMsg("change for Device (%d) ossSlider (%d) value to %d\n", tabNum, sliderNum, newValue);
-	if(tabNum < nSliderTabsCount) {
+	if(tabNum < nSliderTabsCount && sliderNum < SOUND_MIXER_NRDEVICES) {
 		PcmDevice* _pcmDevice = sliderTabs[tabNum].pcmDevice;
 		if(_pcmDevice)
 			audioCtlOssMixerSet(_pcmDevice, sliderNum, newValue, newValue);
@@ -5243,7 +5247,7 @@ void VoodooHDADevice::setMath(UInt8 tabNum, UInt8 sliderNum, UInt8 newValue)
 {
 	VoodooHDAEngine *engine;
 	engine = lookupEngine(tabNum);
-	if (!engine) return;
+	if (!engine || !engine->mChannel) return;
 	UInt8 n, b;
 	bool v = ((sliderNum & 1) == 1);
 	bool s = ((sliderNum & 2) == 2);
@@ -5316,3 +5320,6 @@ void VoodooHDADevice::dumpExtMsg(const char *format, ...)
 	
 	va_end(args);
 }
+
+/* wtlaudio-port-20261220 build marker */
+static const char wtlaudio_port_marker[] __attribute__((used)) = "wtlaudio-port-20261220";
