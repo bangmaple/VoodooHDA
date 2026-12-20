@@ -485,6 +485,9 @@ public:
 	void headsetMicPoll();	/* x3d */
 	UInt32 mIntelSinkMask;	/* x3e: Intel display-codec pins with a sink at late probe */
 	int mIntelDefer;
+	int mLateTick;	/* d3: lateProbeCodecs() passes since the probe window was armed */
+	int mSendRetries;	/* d3: 0 = default (10 x 200 x 10 us); a speculative probe uses 1 */
+	bool mSendQuiet;	/* d3: sendCommands() does not log TIMEOUT (speculative probe of a codec that may not be awake) */
 	char mIntelSinkText[160];
 	UInt32 intelSinkScan(nid_t cad);
 	int mUnshareMoved;	/* x3h */

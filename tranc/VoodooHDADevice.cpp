@@ -226,6 +226,9 @@ bool VoodooHDADevice::init(OSDictionary *dict)
 	mLateSkipped = 0;
 	mIntelSinkMask = 0;
 	mIntelDefer = 0;
+	mLateTick = 0;
+	mSendRetries = 0;
+	mSendQuiet = false;
 	mUnshareMoved = 0;
 	bzero(mChanStarts, sizeof(mChanStarts));
 	mIntelSinkText[0] = 0;
@@ -914,6 +917,7 @@ bool VoodooHDADevice::initHardware(IOService *provider)
 		/* hdmi-audio: poll STATESTS every 2 s for 5 min for codecs that come up after start
 		 * (the Intel display codec appears only once the display driver powers it) */
 		mLateProbeTicks = 150;
+		mLateTick = 0;
 		mStarted = true;
 		mTimerSource->setTimeoutMS(2000);
 		mTimerSource->enable();
@@ -1372,6 +1376,7 @@ bool VoodooHDADevice::resume()
 		/* hdmi-audio x3: a wake (or a relink) is a full link reset with the display audio powered, which is when
 		 * the Intel display codec announces itself on Linux; look for it again for 60 s */
 		mLateProbeTicks = 30;
+		mLateTick = 0;
 		IOLog("VoodooHDA HDMI: resume: STATESTS 0x%04x, late probe re-armed for 60 s\n",
 				(unsigned)readData16(HDAC_STATESTS));
 	}
@@ -2231,7 +2236,7 @@ void VoodooHDADevice::sendCommands(CommandList *commands, nid_t cad)
 	int corbReadPtr;
 	UInt32 *corb;
 	int timeout;
-	int retry = 10;
+	int retry = mSendRetries > 0 ? mSendRetries : 10;
 
 	if (!mCodecs[cad] || !commands || (commands->numCommands < 1))
 		return;
@@ -2281,7 +2286,7 @@ void VoodooHDADevice::sendCommands(CommandList *commands, nid_t cad)
 	} while (((codec->numVerbsSent != commands->numCommands) ||
 			(codec->numRespReceived != commands->numCommands)) && --retry);
 
-	if (retry == 0)
+	if (retry == 0 && !mSendQuiet)
 		errorMsg("TIMEOUT cad=%d, numcmd=%d, sent=%d, received=%d, first verb=0x%x\n", cad, commands->numCommands,
 				codec->numVerbsSent, codec->numRespReceived, commands->verbs[0]);
 
@@ -4366,8 +4371,16 @@ void VoodooHDADevice::lateProbeCodecs()
 	LOCK();
 	stateStatus = readData16(HDAC_STATESTS);
 	mask = stateStatus & HDAC_STATESTS_SDIWAKE_MASK;
-	if (mLateProbeMode >= 2)
-		mask |= (1U << 2);
+	mLateTick++;
+	/* d3 (3.7.5d3): the mode 2 guess at address 2 is only a fallback for a codec that never raises its STATESTS bit.
+	 * The first tick (2 s after start) always came before XeGfx had powered/woken the display codec (A1 audio at
+	 * ~+2.3 s), so the guess was a guaranteed miss: a 20 ms verb timeout under mLock plus a TIMEOUT error line on
+	 * every boot.  Wait for the real STATESTS bit, and guess only from the 4th pass on (8 s), quietly and with a
+	 * single 2 ms wait. */
+	UInt16 guessBit = 0;
+	if (mLateProbeMode >= 2 && !(stateStatus & (1U << 2)) && mLateTick >= 4)
+		guessBit = (1U << 2);
+	mask |= guessBit;
 	for (n = 0; n < HDAC_CODEC_MAX; n++)
 		if (mCodecs[n])
 			mask &= ~(1U << n);
@@ -4394,7 +4407,14 @@ void VoodooHDADevice::lateProbeCodecs()
 		codec->cad = n;
 		codec->lateProbed = true;
 		mCodecs[n] = codec;
+		bool guess = (guessBit & (1U << n)) != 0;
+		if (guess) {
+			mSendQuiet = true;
+			mSendRetries = 1;
+		}
 		UInt32 id = sendCommand(HDA_CMD_GET_PARAMETER(n, 0, HDA_PARAM_VENDOR_ID), n);
+		mSendQuiet = false;
+		mSendRetries = 0;
 		if (id == HDAC_INVALID || id == 0) {
 			/* not there (mode 2 guess, or a stale bit): forget it, try again next tick */
 			mCodecs[n] = NULL;
@@ -5668,7 +5688,7 @@ static int pmSysctlStatus(struct sysctl_oid *oidp, void *arg1, int arg2, struct 
 	return sysctl_handle_string(oidp, buf, sizeof buf, req);
 }
 
-static int gPmVersion = 2;	/* 3.7.5d2 */
+static int gPmVersion = 3;	/* 3.7.5d3 (2 = 3.7.5d2) */
 
 SYSCTL_NODE(_debug, OID_AUTO, vhda_pm, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "VoodooHDA idle codec power management");
 SYSCTL_PROC(_debug_vhda_pm, OID_AUTO, enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, pmSysctlEnable, "I",
@@ -5677,7 +5697,7 @@ SYSCTL_PROC(_debug_vhda_pm, OID_AUTO, idle_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
 		"idle time before the codec goes to D3, 500..600000 ms (default 3000)");
 SYSCTL_PROC(_debug_vhda_pm, OID_AUTO, status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, pmSysctlStatus, "A",
 		"codec power state and counters");
-SYSCTL_INT(_debug_vhda_pm, OID_AUTO, version, CTLFLAG_RD | CTLFLAG_LOCKED, &gPmVersion, 0, "vhda-pm build (2 = 3.7.5d2)");
+SYSCTL_INT(_debug_vhda_pm, OID_AUTO, version, CTLFLAG_RD | CTLFLAG_LOCKED, &gPmVersion, 0, "vhda-pm build (3 = 3.7.5d3, 2 = 3.7.5d2)");
 
 static bool gPmSysctlRegistered = false;
 
