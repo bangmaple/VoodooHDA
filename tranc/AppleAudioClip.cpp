@@ -3740,6 +3740,12 @@ void Float32ToNativeInt32( float *src, signed long *dst, unsigned int count )
 
 #endif
 
+/* vhda-d4: the analog internal speaker engine (not headphones/HDMI); the name is set by setPinName on jack events */
+static bool vhdaIsInternalSpeaker(const char *n)
+{
+	return !strncmp(n, "Internal Macbook Speaker", 24) || !strncmp(n, "Speaker", 7);
+}
+
 IOReturn VoodooHDAEngine::clipOutputSamples(const void *mixBuf, void *sampleBuf, UInt32 firstSampleFrame,
 											UInt32 numSampleFrames, const IOAudioStreamFormat *streamFormat,
 											__unused IOAudioStream *audioStream)
@@ -3814,6 +3820,60 @@ IOReturn VoodooHDAEngine::clipOutputSamples(const void *mixBuf, void *sampleBuf,
       for (int i=firstSample; i<lastSample; i++) {
         floatMixBuf2[i] *= Boost;
       }
+    }
+    /* vhda-d4: internal-speaker loudness stage.  The codec path is already at 0 dB (DAC amp step 87, EAPD on, pin amp
+     * unmuted), so the only headroom left is digital: the OS mix rarely reaches full scale.  Apply a bounded gain,
+     * a 150 Hz 2x one-pole high-pass (sub-bass costs headroom and over-excurses a small driver) and a peak limiter
+     * whose ceiling is -0.5 dBFS, i.e. the DAC never sees more than the full-scale signal it takes at max volume. */
+    if (mSpkGainHalfDB && !mSoftVol && mPortName && vhdaIsInternalSpeaker(mPortName) &&
+        streamFormat->fNumChannels >= 1) {
+      static const float kGain[19] = { 1.0f, 1.0594631f, 1.1220185f, 1.1885022f, 1.2589254f, 1.3335214f, 1.4125375f,
+        1.4962357f, 1.5848932f, 1.6788040f, 1.7782794f, 1.8836491f, 1.9952623f, 2.1134890f, 2.2387211f, 2.3714929f,
+        2.5118864f, 2.6607251f, 2.8183829f };
+      const Float32 ceiling = 0.944f;	/* -0.5 dBFS */
+      UInt32 nch = streamFormat->fNumChannels;
+      UInt32 rate = (UInt32)getSampleRate()->whole;
+      if (rate < 8000 || rate > 384000) rate = 48000;
+      if (rate != mSpkRate) {	/* 1-pole HP: a = 1 / (1 + 2*pi*fc/fs), fc = 150 Hz */
+        mSpkRate = rate;
+        mSpkHpA = 1.0f / (1.0f + 942.4778f / (Float32)rate);
+      }
+      Float32 g = kGain[mSpkGainHalfDB > 18 ? 18 : mSpkGainHalfDB];
+      Float32 a = mSpkHpA;
+      Float32 rel = 1.0f / (0.120f * (Float32)rate);	/* ~120 ms limiter release */
+      Float32 env = mSpkEnv;
+      UInt32 frames = numSamples / nch;
+      Float32 *p = floatMixBuf2 + firstSample;
+      for (UInt32 f = 0; f < frames; f++, p += nch) {
+        Float32 peak = 0.0f;
+        for (UInt32 c = 0; c < nch && c < 2; c++) {
+          Float32 x = p[c];
+          Float32 y1 = a * (mSpkHp[c][0][1] + x - mSpkHp[c][0][0]);
+          mSpkHp[c][0][0] = x; mSpkHp[c][0][1] = y1;
+          Float32 y2 = a * (mSpkHp[c][1][1] + y1 - mSpkHp[c][1][0]);
+          mSpkHp[c][1][0] = y1; mSpkHp[c][1][1] = y2;
+          y2 *= g;
+          p[c] = y2;
+          Float32 m = y2 < 0.0f ? -y2 : y2;
+          if (m > peak) peak = m;
+        }
+        for (UInt32 c = 2; c < nch; c++) {	/* surround/extra channels: gain only */
+          p[c] *= g;
+          Float32 m = p[c] < 0.0f ? -p[c] : p[c];
+          if (m > peak) peak = m;
+        }
+        if (peak * env > ceiling)
+          env = ceiling / peak;		/* instant attack */
+        else if (env < 1.0f) {
+          env += (1.0f - env) * rel;	/* smooth release */
+          if (env > 1.0f) env = 1.0f;
+        }
+        for (UInt32 c = 0; c < nch; c++) {
+          Float32 v = p[c] * env;
+          p[c] = v > ceiling ? ceiling : v < -ceiling ? -ceiling : v;	/* safety clamp */
+        }
+      }
+      mSpkEnv = env;
     }
     if (mSoftVol) {	/* hdmi-audio x3f: software volume/mute (Intel HDMI/DP engines only) */
       UInt32 nch = streamFormat->fNumChannels ? streamFormat->fNumChannels : 1;

@@ -362,6 +362,12 @@ bool VoodooHDADevice::init(OSDictionary *dict)
 	else
 		Boost = 0;
 
+	/* vhda-d4: internal-speaker loudness stage, half-dB steps, hard-capped at +9 dB; 0 = off */
+	verboseLevelNum = OSDynamicCast(OSNumber, dict->getObject("SpeakerGainHalfDB"));
+	mSpkGainHalfDB = verboseLevelNum ? verboseLevelNum->unsigned32BitValue() : 0;
+	if (mSpkGainHalfDB > 18)
+		mSpkGainHalfDB = 18;
+
 	osBool = OSDynamicCast(OSBoolean, dict->getObject(kVoodooHDAAllowMSI));
 	mAllowMSI = (osBool ? osBool->isTrue() : true);
 
@@ -1090,6 +1096,7 @@ bool VoodooHDADevice::createAudioEngine(Channel *channel)
 
     //  audioEngine->mDisableInputMonitor = mDisableInputMonitor;
     audioEngine->Boost = Boost;
+    audioEngine->mSpkGainHalfDB = mSpkGainHalfDB;
 
     /*
      * For HDMI/DP engines, only activate if the pin has a connected display.

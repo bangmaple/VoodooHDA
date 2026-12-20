@@ -27,6 +27,12 @@ public:
 	UInt32 mSampleSize;
 	UInt32 mNumSampleFrames;
 	UInt32 Boost;
+	/* vhda-d4: internal-speaker loudness stage (gain + 150 Hz high-pass + peak limiter), see clipOutputSamples */
+	UInt32 mSpkGainHalfDB;	/* 0 = off; 1..18 = +0.5..+9 dB (hard cap) */
+	float mSpkHp[2][2][2];	/* [channel][stage] {x1, y1} */
+	float mSpkEnv;		/* limiter gain, 1.0 = no reduction */
+	UInt32 mSpkRate;	/* sample rate the high-pass coefficient was computed for */
+	float mSpkHpA;
 
 	Channel *mChannel;
 	VoodooHDADevice *mDevice;

@@ -100,6 +100,7 @@ public:
 //
 	bool mSwitchCh;
 	UInt32 Boost;
+	UInt32 mSpkGainHalfDB;	/* vhda-d4: plist SpeakerGainHalfDB */
 	
 	const char *mControllerName;
 	UInt32 mDeviceId, mSubDeviceId;

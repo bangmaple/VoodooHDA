@@ -68,6 +68,13 @@ bool VoodooHDAEngine::initWithChannel(Channel *channel)
 		goto done;
 
 	mChannel = channel;
+	mSpkGainHalfDB = 0;
+	mSpkEnv = 1.0f;
+	mSpkRate = 0;
+	mSpkHpA = 0.0f;
+	for (int c = 0; c < 2; c++)
+		for (int s = 0; s < 2; s++)
+			mSpkHp[c][s][0] = mSpkHp[c][s][1] = 0.0f;
 
 	result = true;
 done:
@@ -791,6 +798,10 @@ int VoodooHDAEngine::getEngineId()
 IOReturn VoodooHDAEngine::performAudioEngineStart()
 {
 	takeTimeStamp(false);
+	mSpkEnv = 1.0f;
+	for (int c = 0; c < 2; c++)
+		for (int s = 0; s < 2; s++)
+			mSpkHp[c][s][0] = mSpkHp[c][s][1] = 0.0f;
 	mDevice->channelStart(mChannel);
 
 	return kIOReturnSuccess;
