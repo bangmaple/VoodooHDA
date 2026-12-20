@@ -19,6 +19,7 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
 
 #include <kern/locks.h>
 
@@ -27,6 +28,12 @@
 #endif
 
 #define HDAC_REVISION "20120126_0002"
+
+/* vhda-pm 3.7.5d2: runtime knobs (sysctl debug.vhda_pm.*).  enable defaults to 0: the build behaves like 3.7.5d1. */
+static volatile int gPmEnable = 0;	/* 1 = idle AFG D3, 2 = also unused widgets D3 while awake */
+static volatile int gPmIdleMs = 3000;
+static volatile int gPmDepopMs = 100;	/* Linux hda_set_power_state(): 100 ms before D3 ("click noise at power-down") */
+static VoodooHDADevice *gPmDev = NULL;
 
 #define LOCK()		lock(__FUNCTION__)
 #define UNLOCK()	unlock(__FUNCTION__)
@@ -226,6 +233,11 @@ bool VoodooHDADevice::init(OSDictionary *dict)
 	mRelinkAt = 135;	/* 30 s into the 5 min window */
 	mRelinkSkipLogged = false;
 	mHwSuspended = false;
+	mPmTimer = NULL;
+	mPmIdle = mPmSusp = mPmWakeReq = mPmNodesDown = false;
+	mPmStarting = 0;
+	mPmLastNs = 0;
+	mPmEntries = mPmWakes = mPmFails = mPmNodeCnt = 0;
 	mSleepFix = true;
 	mPollTick = 0;
 	mX3lFix = true;
@@ -929,9 +941,16 @@ void VoodooHDADevice::stop(IOService *provider)
 		mNotificationObj = NULL;
 	}
 
+	pmSysctlUnregister();
 	disableEventSources();
 
 	if (mWorkLoop) {
+		if (mPmTimer) {
+			mPmTimer->cancelTimeout();
+			mWorkLoop->removeEventSource(mPmTimer);
+			mPmTimer->release();
+			mPmTimer = NULL;
+		}
 		if (mTimerSource) {
 			mWorkLoop->removeEventSource(mTimerSource);
 			mTimerSource->release();
@@ -1192,6 +1211,9 @@ bool VoodooHDADevice::suspend()
 		//logMsg("VoodooHDADevice[%p]::suspend\n", this);
 
 	LOCK();
+	mPmSusp = true;	/* vhda-pm */
+	if (mPmTimer)
+		mPmTimer->cancelTimeout();
 	if (mSleepFix) {
 		/* kext-audit x3k-a1: the 10 s poll timer runs on our own workloop and kept sending ~250 codec verbs per
 		 * tick to the reset controller during sleep (each verb then busy-waits up to 20 ms in sendCommands) */
@@ -1353,6 +1375,12 @@ bool VoodooHDADevice::resume()
 		IOLog("VoodooHDA HDMI: resume: STATESTS 0x%04x, late probe re-armed for 60 s\n",
 				(unsigned)readData16(HDAC_STATESTS));
 	}
+	mPmIdle = false;	/* vhda-pm: resume() powered every node up and restored the state */
+	mPmNodesDown = mPmWakeReq = false;
+	mPmSusp = false;
+	mPmLastNs = mach_absolute_time();
+	if (gPmEnable > 0)
+		pmArm(gPmIdleMs);
 	if (mSleepFix && mHwSuspended) {
 		mHwSuspended = false;
 		mPollTick = 0;	/* publish the diag state on the first tick after wake */
@@ -1687,7 +1715,12 @@ IOReturn VoodooHDADevice::handleAction(OSObject *owner, void *arg0, void *arg1, 
 		if (mode > 5 || (st > 2))
 			return kIOReturnBadArgument;
 		device->lock(__FUNCTION__);
-		bool asleep = device->mSleepFix && device->mHwSuspended;
+		bool asleep = (device->mSleepFix && device->mHwSuspended) || device->mPmIdle;
+		if (device->mPmIdle && !device->mPmSusp && st == 1) {	/* vhda-pm: wake applies the LED (dirty) */
+			device->mPmWakeReq = true;
+			device->pmArm(1);
+		} else if (gPmEnable > 0)
+			device->pmArm(gPmIdleMs);
 		if (st != 2) {
 			if (device->mMicLedMode && device->mMicLedMode != mode && !asleep)
 				device->micLedRestore(device->mMicLedMode);
@@ -1859,6 +1892,16 @@ bool VoodooHDADevice::setupWorkloop()
 		return false;
 	}
 	mTimerSource->setTimeoutMS(5000);
+
+	/* vhda-pm 3.7.5d2: idle power timer; does nothing until debug.vhda_pm.enable = 1 */
+	mPmTimer = IOTimerEventSource::timerEventSource(this, (IOTimerEventSource::Action) &VoodooHDADevice::pmTimeout);
+	if (mPmTimer && mWorkLoop->addEventSource(mPmTimer) == kIOReturnSuccess) {
+		mPmTimer->enable();
+		pmSysctlRegister();
+	} else if (mPmTimer) {
+		mPmTimer->release();
+		mPmTimer = NULL;
+	}
 
 	IOService* _provider = getProvider();
 	mInterruptSource = IOFilterInterruptEventSource::filterInterruptEventSource(this,
@@ -2794,6 +2837,12 @@ void VoodooHDADevice::handleUnsolicited(Codec *codec, UInt32 tag, UInt32 resp)
         IOLog("VoodooHDA DBG: unsol tag=0x%x resp=0x%08x flags=0x%x\n",
               (unsigned)tag, (unsigned)resp, flags);
       }
+      if (mPmIdle && pmManaged(codec)) {
+        /* vhda-pm: codec asleep; wake it from the pm timer (needs mLock dropped around mixerResume) */
+        mPmWakeReq = true;
+        pmArm(1);
+        break;
+      }
       switchHandler(funcGroup, false);
       /* Presence change — standard jack switching */
 //      if (flags & 0x01) {
@@ -2955,7 +3004,7 @@ void VoodooHDADevice::timeoutOccurred(OSObject *owner, IOTimerEventSource *sourc
 		return;
 	}
 	device->intelHdmiPollPresence();
-	if (device->mMicLedDirty && device->mMicLedMode)	/* micmute-led x3m: after a wake */
+	if (device->mMicLedDirty && device->mMicLedMode && !device->mPmIdle)	/* micmute-led x3m: after a wake */
 		device->mMicLedDirty = !device->micLedWrite(device->mMicLedMode, device->mMicLedState);
 	device->unlock(__FUNCTION__);
 	if (device->mLateProbeMode)
@@ -3434,6 +3483,8 @@ void VoodooHDADevice::channelStop(Channel *channel, const bool shouldLock)
 		sendCommand(HDA_CMD_SET_CONV_STREAM_CHAN(cad, channel->io[i], 0), cad);
 	}
 
+	pmStreamEndLocked(channel, false);
+
 	if (shouldLock)
 		UNLOCK();
 }
@@ -3486,6 +3537,7 @@ void VoodooHDADevice::channelStart(Channel *channel, const bool shouldLock)
 {
   if (shouldLock)
     LOCK();
+  bool pmHeld = pmStreamBeginLocked(channel);	/* vhda-pm: codec to D0 + restore before the stream */
   if (mLateProbeMode && channel >= mChannels && channel < mChannels + 64)
     mChanStarts[channel - mChannels]++;	/* x3j diag */
   
@@ -3501,6 +3553,7 @@ void VoodooHDADevice::channelStart(Channel *channel, const bool shouldLock)
   streamSetId(channel);
   streamSetup(channel);
   streamStart(channel);
+  pmStreamEndLocked(channel, pmHeld);
   
   if (channel->pcmDevice && channel->pcmDevice->digital >= 2 && mFBNotifier) {
     nid_t pin = getHDMIPinForChannel(channel);
@@ -3906,7 +3959,7 @@ void VoodooHDADevice::headsetMicPoll()
 	int n = 0;
 
 	LOCK();
-	if (mSleepFix && mHwSuspended) {
+	if ((mSleepFix && mHwSuspended) || mPmIdle) {	/* vhda-pm: no verbs to a codec in D3 */
 		UNLOCK();
 		return;
 	}
@@ -5324,5 +5377,333 @@ void VoodooHDADevice::dumpExtMsg(const char *format, ...)
 /* wtlaudio-port-20261220 build marker */
 static const char wtlaudio_port_marker[] __attribute__((used)) = "wtlaudio-port-20261220";
 
-/* usb-audio-20261220 build marker: LE link (Apple IOAudioFamily resolved at load, not embedded) */
-static const char usbaudio_le_marker[] __attribute__((used)) = "usb-audio-le-20261220";
+/*
+ * vhda-pm 3.7.5d2: idle power management of the Realtek codec (Linux snd_hda_codec power_save + alc_suspend/alc_resume
+ * model; the Intel display codec and the controller are not touched).
+ *   idle  (pmTimeout, no stream for idle_ms): output EAPD off, output pin ctl 0 (alc_auto_setup_eapd(false) +
+ *         alc_shutup_pins()), depop delay, AFG D3, wait until the AFG reports D3.
+ *   wake  (channelStart, unsolicited jack event, mic-LED action): the same sequence resume() runs after a codec reset:
+ *         powerup() (AFG + all nodes D0), applyAppleALCWakeVerbs, audioCommit (amps, selectors, pin ctl, EAPD),
+ *         mixerResume (OSS levels), switchInit/switchHandler, headphone coefficient init, mic LED.  Done before the
+ *         stream is programmed.
+ * An LED that is lit keeps the AFG in D0 (Linux gpio_led_power_filter: GPIO state is lost in D3).
+ */
+static inline UInt64 pmNowNs()
+{
+	UInt64 ns;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+}
+
+void VoodooHDADevice::pmArm(UInt32 ms)
+{
+	if (mPmTimer)
+		mPmTimer->setTimeoutMS(ms ? ms : 1);
+}
+
+void VoodooHDADevice::pmKick(UInt32 ms)
+{
+	pmArm(ms);
+}
+
+bool VoodooHDADevice::pmBusyLocked()
+{
+	if (mPmStarting > 0 || mLateProbing)
+		return true;
+	if (mMicLedMode && mMicLedState == 1)
+		return true;
+	for (int i = 0; i < mNumChannels; i++)
+		if (mChannels[i].funcGroup && pmManaged(mChannels[i].funcGroup->codec) &&
+				(mChannels[i].flags & HDAC_CHN_RUNNING))
+			return true;
+	return false;
+}
+
+/* verb + wait until the AFG reports the state (Linux snd_hda_sync_power_state); mLock held */
+bool VoodooHDADevice::pmSetAfg(FunctionGroup *funcGroup, UInt32 state)
+{
+	nid_t cad = funcGroup->codec->cad;
+	sendCommand(HDA_CMD_SET_POWER_STATE(cad, funcGroup->nid, state), cad);
+	for (int i = 0; i < 100; i++) {
+		UInt32 r = sendCommand(HDA_CMD_GET_POWER_STATE(cad, funcGroup->nid), cad);
+		if (r != HDAC_INVALID && HDA_CMD_GET_POWER_STATE_ACT(r) == state)
+			return true;
+		IOSleep(1);
+	}
+	return false;
+}
+
+void VoodooHDADevice::pmEnterIdleLocked()
+{
+	if (mPmIdle || mPmSusp || (mSleepFix && mHwSuspended) || pmBusyLocked())
+		return;
+	bool all = true, any = false;
+	for (int c = 0; c < HDAC_CODEC_MAX; c++) {
+		Codec *codec = mCodecs[c];
+		if (!pmManaged(codec))
+			continue;
+		for (int f = 0; f < codec->numFuncGroups; f++) {
+			FunctionGroup *fg = &codec->funcGroups[f];
+			if (fg->nodeType != HDA_PARAM_FCT_GRP_TYPE_NODE_TYPE_AUDIO)
+				continue;
+			any = true;
+			nid_t cad = codec->cad;
+			for (int n = fg->startNode; n < fg->endNode; n++) {
+				Widget *w = widgetGet(fg, n);
+				if (!w || w->type != HDA_PARAM_AUDIO_WIDGET_CAP_TYPE_PIN_COMPLEX)
+					continue;
+				if (w->params.eapdBtl != HDAC_INVALID) {
+					UInt32 val = w->params.eapdBtl & ~HDA_CMD_SET_EAPD_BTL_ENABLE_EAPD;
+					if (fg->audio.quirks & HDA_QUIRK_EAPDINV)
+						val ^= HDA_CMD_SET_EAPD_BTL_ENABLE_EAPD;
+					sendCommand(HDA_CMD_SET_EAPD_BTL_ENABLE(cad, w->nid, val), cad);
+				}
+				if (w->pin.ctrl & HDA_CMD_SET_PIN_WIDGET_CTRL_OUT_ENABLE)
+					sendCommand(HDA_CMD_SET_PIN_WIDGET_CTRL(cad, w->nid, 0), cad);
+			}
+		}
+	}
+	if (!any)
+		return;
+	IOSleep(gPmDepopMs);
+	for (int c = 0; c < HDAC_CODEC_MAX; c++) {
+		Codec *codec = mCodecs[c];
+		if (!pmManaged(codec))
+			continue;
+		for (int f = 0; f < codec->numFuncGroups; f++) {
+			FunctionGroup *fg = &codec->funcGroups[f];
+			if (fg->nodeType == HDA_PARAM_FCT_GRP_TYPE_NODE_TYPE_AUDIO && !pmSetAfg(fg, HDA_CMD_POWER_STATE_D3))
+				all = false;
+		}
+	}
+	mPmIdle = true;
+	mPmNodesDown = false;
+	mPmEntries++;
+	if (!all) {	/* an AFG did not reach D3: undo, keep the driver in its stock state */
+		mPmFails++;
+		pmWakeLocked();
+		gPmEnable = 0;
+		IOLog("VoodooHDA PM: AFG did not report D3, idle power management switched off\n");
+	}
+}
+
+/* unused (enable == 0) nodes to D3 while the AFG stays in D0; vendor/beep/power widgets and used pins are left alone */
+void VoodooHDADevice::pmNodesDownLocked()
+{
+	for (int c = 0; c < HDAC_CODEC_MAX; c++) {
+		Codec *codec = mCodecs[c];
+		if (!pmManaged(codec))
+			continue;
+		for (int f = 0; f < codec->numFuncGroups; f++) {
+			FunctionGroup *fg = &codec->funcGroups[f];
+			if (fg->nodeType != HDA_PARAM_FCT_GRP_TYPE_NODE_TYPE_AUDIO)
+				continue;
+			nid_t cad = codec->cad;
+			for (int n = fg->startNode; n < fg->endNode; n++) {
+				Widget *w = widgetGet(fg, n);
+				if (!w || w->enable || !HDA_PARAM_AUDIO_WIDGET_CAP_POWER_CTRL(w->params.widgetCap))
+					continue;
+				int t = w->type;
+				if (t == HDA_PARAM_AUDIO_WIDGET_CAP_TYPE_PIN_COMPLEX) {
+					if (HDA_CONFIG_DEFAULTCONF_CONNECTIVITY(w->pin.config) != 1 || n == 0x1a)
+						continue;	/* only pins with no physical connection; 0x1a carries the mic LED VREF */
+				} else if (t != HDA_PARAM_AUDIO_WIDGET_CAP_TYPE_AUDIO_OUTPUT && t != HDA_PARAM_AUDIO_WIDGET_CAP_TYPE_AUDIO_INPUT &&
+						t != HDA_PARAM_AUDIO_WIDGET_CAP_TYPE_AUDIO_MIXER && t != HDA_PARAM_AUDIO_WIDGET_CAP_TYPE_AUDIO_SELECTOR)
+					continue;
+				sendCommand(HDA_CMD_SET_POWER_STATE(cad, n, HDA_CMD_POWER_STATE_D3), cad);
+				mPmNodeCnt++;
+			}
+		}
+	}
+	mPmNodesDown = true;
+}
+
+void VoodooHDADevice::pmNodesUpLocked()
+{
+	for (int c = 0; c < HDAC_CODEC_MAX; c++) {
+		Codec *codec = mCodecs[c];
+		if (!pmManaged(codec))
+			continue;
+		for (int f = 0; f < codec->numFuncGroups; f++)
+			if (codec->funcGroups[f].nodeType == HDA_PARAM_FCT_GRP_TYPE_NODE_TYPE_AUDIO)
+				powerup(&codec->funcGroups[f]);
+	}
+	mPmNodesDown = false;
+}
+
+/* mLock held on entry and exit (dropped around mixerResume, like resume()); mPmIdle is cleared first so a second
+ * caller during that window does not run the sequence again */
+void VoodooHDADevice::pmWakeLocked()
+{
+	mPmIdle = false;
+	mPmWakeReq = false;
+	mPmStarting++;	/* the timer must not idle again while the restore runs */
+	mPmWakes++;
+	for (int c = 0; c < HDAC_CODEC_MAX; c++) {
+		Codec *codec = mCodecs[c];
+		if (!pmManaged(codec))
+			continue;
+		for (int f = 0; f < codec->numFuncGroups; f++) {
+			FunctionGroup *fg = &codec->funcGroups[f];
+			if (fg->nodeType != HDA_PARAM_FCT_GRP_TYPE_NODE_TYPE_AUDIO)
+				continue;
+			if (!pmSetAfg(fg, HDA_CMD_POWER_STATE_D0))
+				mPmFails++;
+			powerup(fg);
+			applyAppleALCWakeVerbs(fg);
+			audioCommit(fg);
+			UNLOCK();
+			for (int i = 0; i < fg->audio.numPcmDevices; i++)
+				mixerResume(&fg->audio.pcmDevices[i]);
+			LOCK();
+			switchInit(fg);
+			if (fg->mSwitchEnable)
+				switchHandler(fg, false);
+		}
+	}
+	mPmNodesDown = false;
+	mRtkHpDone = false;	/* x3i: ALC236/256 headphone coefficients are redone (analogJackPoll, lateprobe builds) */
+	if (mLateProbeMode)
+		analogJackPoll();
+	if (mMicLedMode)
+		mMicLedDirty = !micLedWrite(mMicLedMode, mMicLedState);
+	mPmLastNs = pmNowNs();
+	mPmStarting--;
+}
+
+/* channelStart(), mLock held: true = mPmStarting was raised and pmStreamEndLocked(.., true) must drop it */
+bool VoodooHDADevice::pmStreamBeginLocked(Channel *channel)
+{
+	if (!channel->funcGroup || !pmManaged(channel->funcGroup->codec) || (!gPmEnable && !mPmIdle))
+		return false;
+	mPmStarting++;
+	if (mPmIdle)
+		pmWakeLocked();
+	mPmLastNs = pmNowNs();
+	return true;
+}
+
+void VoodooHDADevice::pmStreamEndLocked(Channel *channel, bool starting)
+{
+	if (starting) {
+		mPmStarting--;
+		if (gPmEnable >= 2 && !mPmNodesDown)
+			pmNodesDownLocked();
+		return;
+	}
+	/* channelStop() */
+	if (channel->funcGroup && pmManaged(channel->funcGroup->codec) && gPmEnable > 0) {
+		mPmLastNs = pmNowNs();
+		pmArm(gPmIdleMs);
+	}
+}
+
+__attribute__((visibility("hidden")))
+void VoodooHDADevice::pmTimeout(OSObject *owner, IOTimerEventSource *source)
+{
+	VoodooHDADevice *d = OSDynamicCast(VoodooHDADevice, owner);
+	if (!d)
+		return;
+	d->lock(__FUNCTION__);
+	if (d->mPmSusp || (d->mSleepFix && d->mHwSuspended)) {
+		d->unlock(__FUNCTION__);
+		return;
+	}
+	if (d->mPmIdle) {
+		if (d->mPmWakeReq || !gPmEnable)
+			d->pmWakeLocked();
+	} else if (!gPmEnable) {
+		if (d->mPmNodesDown)
+			d->pmNodesUpLocked();
+	} else if (d->pmBusyLocked()) {
+		d->mPmLastNs = pmNowNs();
+		source->setTimeoutMS(gPmIdleMs);
+	} else {
+		UInt64 idle = (UInt64)gPmIdleMs * 1000000ULL, el = pmNowNs() - d->mPmLastNs;
+		if (el < idle)
+			source->setTimeoutMS((UInt32)((idle - el) / 1000000ULL) + 1);
+		else
+			d->pmEnterIdleLocked();
+	}
+	d->unlock(__FUNCTION__);
+}
+
+void VoodooHDADevice::pmStatus(char *buf, size_t len)
+{
+	snprintf(buf, len, "enable %d idle_ms %d state %s entries %u wakes %u fails %u nodes_d3 %u nodes_down %d",
+			(int)gPmEnable, (int)gPmIdleMs, mPmIdle ? "D3" : "D0", (unsigned)mPmEntries, (unsigned)mPmWakes,
+			(unsigned)mPmFails, (unsigned)mPmNodeCnt, (int)mPmNodesDown);
+}
+
+static int pmSysctlEnable(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+	int val = gPmEnable;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err == 0 && req->newptr != USER_ADDR_NULL && val >= 0 && val <= 2) {
+		gPmEnable = val;
+		if (gPmDev)
+			gPmDev->pmKick(val ? gPmIdleMs : 1);	/* 0: the timer wakes a sleeping codec */
+	}
+	(void)arg1; (void)arg2;
+	return err;
+}
+
+static int pmSysctlIdle(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+	int val = gPmIdleMs;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err == 0 && req->newptr != USER_ADDR_NULL && val >= 500 && val <= 600000)
+		gPmIdleMs = val;
+	(void)arg1; (void)arg2;
+	return err;
+}
+
+static int pmSysctlStatus(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+	char buf[160];
+	buf[0] = 0;
+	if (gPmDev)
+		gPmDev->pmStatus(buf, sizeof buf);
+	(void)arg1; (void)arg2;
+	return sysctl_handle_string(oidp, buf, sizeof buf, req);
+}
+
+static int gPmVersion = 2;	/* 3.7.5d2 */
+
+SYSCTL_NODE(_debug, OID_AUTO, vhda_pm, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "VoodooHDA idle codec power management");
+SYSCTL_PROC(_debug_vhda_pm, OID_AUTO, enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, pmSysctlEnable, "I",
+		"0 = off (default), 1 = AFG D3 after idle_ms without a stream, 2 = also unused widgets D3 while awake");
+SYSCTL_PROC(_debug_vhda_pm, OID_AUTO, idle_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, pmSysctlIdle, "I",
+		"idle time before the codec goes to D3, 500..600000 ms (default 3000)");
+SYSCTL_PROC(_debug_vhda_pm, OID_AUTO, status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, pmSysctlStatus, "A",
+		"codec power state and counters");
+SYSCTL_INT(_debug_vhda_pm, OID_AUTO, version, CTLFLAG_RD | CTLFLAG_LOCKED, &gPmVersion, 0, "vhda-pm build (2 = 3.7.5d2)");
+
+static bool gPmSysctlRegistered = false;
+
+void VoodooHDADevice::pmSysctlRegister()
+{
+	if (gPmSysctlRegistered)
+		return;
+	gPmDev = this;
+	sysctl_register_oid(&sysctl__debug_vhda_pm);
+	sysctl_register_oid(&sysctl__debug_vhda_pm_enable);
+	sysctl_register_oid(&sysctl__debug_vhda_pm_idle_ms);
+	sysctl_register_oid(&sysctl__debug_vhda_pm_status);
+	sysctl_register_oid(&sysctl__debug_vhda_pm_version);
+	gPmSysctlRegistered = true;
+}
+
+void VoodooHDADevice::pmSysctlUnregister()
+{
+	if (!gPmSysctlRegistered)
+		return;
+	gPmEnable = 0;
+	gPmDev = NULL;
+	sysctl_unregister_oid(&sysctl__debug_vhda_pm_version);
+	sysctl_unregister_oid(&sysctl__debug_vhda_pm_status);
+	sysctl_unregister_oid(&sysctl__debug_vhda_pm_idle_ms);
+	sysctl_unregister_oid(&sysctl__debug_vhda_pm_enable);
+	sysctl_unregister_oid(&sysctl__debug_vhda_pm);
+	gPmSysctlRegistered = false;
+}

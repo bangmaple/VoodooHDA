@@ -508,6 +508,31 @@ public:
 	void micLedRestore(UInt8 mode);
 	void micLedReadback();
 	void intelUnshareConverter(Channel *channel, nid_t pin, int ourIdx);
+	/* vhda-pm 3.7.5d2: idle power management of the Realtek codec(s) (the Intel display codec is never touched).
+	 * debug.vhda_pm.enable (default 0): AFG D3 after idle_ms without a running stream, D0 + the resume() restore
+	 * sequence before a stream starts.  level 2: also unused (enable == 0) widgets D3 while awake. */
+	IOTimerEventSource *mPmTimer;
+	volatile bool mPmIdle;	/* managed AFGs are in D3 */
+	volatile bool mPmSusp;	/* between suspend() and resume(): the pm timer does nothing */
+	bool mPmWakeReq, mPmNodesDown;
+	int mPmStarting;	/* channelStart() between its wake and streamStart() */
+	UInt64 mPmLastNs;	/* last stream start/stop/wake */
+	UInt32 mPmEntries, mPmWakes, mPmFails, mPmNodeCnt;
+	static void pmTimeout(OSObject *owner, IOTimerEventSource *source);
+	static bool pmManaged(Codec *codec) { return codec && codec->vendorId == 0x10ec; }
+	void pmArm(UInt32 ms);
+	void pmKick(UInt32 ms);	/* from the sysctl / user-client paths, no lock needed */
+	bool pmBusyLocked();
+	bool pmSetAfg(FunctionGroup *funcGroup, UInt32 state);
+	void pmEnterIdleLocked();
+	void pmWakeLocked();	/* mLock held, returns with it held (drops it around mixerResume like resume()) */
+	void pmNodesDownLocked();
+	void pmNodesUpLocked();
+	bool pmStreamBeginLocked(Channel *channel);
+	void pmStreamEndLocked(Channel *channel, bool starting);
+	void pmStatus(char *buf, size_t len);
+	void pmSysctlRegister();
+	void pmSysctlUnregister();
 	UInt32 mSlotActRet[16];	/* x3c: last activateAudioEngine() result per HDMI slot (0 = ok or never tried) */
 	/* x3c: an Intel display-codec sink is there when the pin reports presence (bit 31) or ELD valid (bit 30) */
 	static bool intelSinkPresent(UInt32 s) { return s != 0xffffffffU && (s & 0xc0000000U) != 0; }
