@@ -5323,3 +5323,6 @@ void VoodooHDADevice::dumpExtMsg(const char *format, ...)
 
 /* wtlaudio-port-20261220 build marker */
 static const char wtlaudio_port_marker[] __attribute__((used)) = "wtlaudio-port-20261220";
+
+/* usb-audio-20261220 build marker: LE link (Apple IOAudioFamily resolved at load, not embedded) */
+static const char usbaudio_le_marker[] __attribute__((used)) = "usb-audio-le-20261220";
