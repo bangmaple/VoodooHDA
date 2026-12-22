@@ -15,7 +15,7 @@ Full machine project (EFI, SSDTs, notes, other kexts): https://github.com/bangma
 | x3l | 1be16e71... | The speaker/headphone output and the headset mic shared one pcmDevice, so VolumeChangeFix/MuteFix let the headset-mic volume or mute clobber the DAC and pin levels (speaker and headphone both silent after switching outputs). Output engines now set only playback levels, input engines only capture levels (`vhda-x3l=0` restores x3k). Sleep: the 10 s poll timer stops in `suspend()`, verbs are refused while the link is in reset (`vhda-sleepfix=0` restores x3k). |
 | x3m | **51560e4744d955d59ed89d144be312b1cce458fd53e273172fed1d3588fc914a** (CFBundleVersion 3.7.3, the installed build) | Mic-mute key LED: user-client action `0x4d4c0000 \| mode<<8 \| state` with the five HP ALC236 LED wirings from Linux `alc269.c` (GPIO0 high/low, pin 0x1a VREF, coef 0x35 normal/inverted); re-applied after wake; readback in ioreg `VoodooHDA-MicLED`. Only the first Realtek audio function group is touched, and nothing is written until something calls the action. `vhda-micled=0` refuses every LED call. `hp/micledd.c` is the LaunchAgent that follows the default input device's mute and drives the LED. |
 
-## LE variant, 3.7.5d1 to d4 (installed in the auxiliary kernel collection)
+## LE variant, 3.7.5d1 to d6 (installed in the auxiliary kernel collection)
 
 The BL build above compiles Apple's IOAudioFamily 740.1 into the kext, which makes the real IOAudioFamily in the system kernel
 collection fail with "class IOAudioControl is a duplicate" and keeps AppleUSBAudio from loading. The LE build uses the same
@@ -29,6 +29,19 @@ is installed through the auxiliary kernel collection (`/Library/Extensions`), no
 | 3.7.5d2 | `fc1a1d246b97b44b196df2044a64c371f17af72fa20de0ea9283918d6bc9fc8e` | idle codec power management, runtime `debug.vhda_pm.*`, off by default |
 | 3.7.5d3 | `fd033ba3bfb002fdcc1a964d584c5ea03d3de4acba9be1915f61668206caf1d0` | late probe no longer guesses codec address 2 before XeGfx wakes the display codec (no more `TIMEOUT cad=2` at boot) |
 | 3.7.5d4 | `09e0cc48a3009a9a8f3f47a8bc8d56cca0ce830b5a0b31fe962c03202a627fba` | internal speaker loudness stage: plist `SpeakerGainHalfDB` (default 12 = +6 dB, 0 = off), 150 Hz high-pass, peak limiter |
+| 3.7.5d5 | `49c8ccc6aaea45d816f6272a23ee4851428b8038319bd23b63398a751965b8f1` | display codec restore after wake deferred until XeGfx has powered display audio (no `cad=2` verb timeouts). Was installed, replaced by d6; the wake behaviour has no recorded verification |
+| 3.7.5d6 | `c93368eca0b00243b0db5562f4b87520249234984d8b3883792fd22ddd69a9aa` | a non-finite sample can no longer leave the internal speaker stage silent until `coreaudiod` restarts. Currently installed. The cause was inferred from the code and the symptom; the non-finite sample was never captured and the fix has not been reproduced against one |
+
+The d5 and d6 hashes are of builds that append one marker line to the end of `tranc/VoodooHDADevice.cpp`, which is not
+committed. With that line appended, this branch's script and `hp/Info.plist.le` reproduce the hash byte for byte; without
+it the hash differs. For d6 (d5 is the same with `d5` and its own comment text, `deferred display-codec restore after wake`):
+
+```
+/* vhda-d6-20261221 build marker: NaN-safe internal-speaker stage */
+static const char vhda_d6_marker[] __attribute__((used)) = "vhda-d6-20261221";
+```
+
+(preceded by an empty line).
 
 ```
 OUT=/path/to/out bash hp/build-voodoohda-le.sh
