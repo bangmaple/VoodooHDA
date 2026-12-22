@@ -3741,6 +3741,14 @@ void Float32ToNativeInt32( float *src, signed long *dst, unsigned int count )
 #endif
 
 /* vhda-d4: the analog internal speaker engine (not headphones/HDMI); the name is set by setPinName on jack events */
+/* vhda-d6: finite test on the bit pattern (exponent all ones = inf/NaN); immune to -ffast-math folding isfinite() */
+static inline bool vhdaFinite(Float32 v)
+{
+	union { Float32 f; UInt32 u; } b;
+	b.f = v;
+	return (b.u & 0x7f800000U) != 0x7f800000U;
+}
+
 static bool vhdaIsInternalSpeaker(const char *n)
 {
 	return !strncmp(n, "Internal Macbook Speaker", 24) || !strncmp(n, "Speaker", 7);
@@ -3841,13 +3849,22 @@ IOReturn VoodooHDAEngine::clipOutputSamples(const void *mixBuf, void *sampleBuf,
       Float32 g = kGain[mSpkGainHalfDB > 18 ? 18 : mSpkGainHalfDB];
       Float32 a = mSpkHpA;
       Float32 rel = 1.0f / (0.120f * (Float32)rate);	/* ~120 ms limiter release */
+      /* vhda-d6: the high-pass and limiter are recursive; one inf/NaN sample from a client made their state NaN for
+       * good, NaN passes every comparison below and the DAC got silence until the engine restarted (killall
+       * coreaudiod).  Non-finite input counts as 0 and a non-finite state is reset. */
+      for (int c = 0; c < 2; c++)
+        for (int s = 0; s < 2; s++)
+          if (!vhdaFinite(mSpkHp[c][s][0]) || !vhdaFinite(mSpkHp[c][s][1]))
+            mSpkHp[c][s][0] = mSpkHp[c][s][1] = 0.0f;
+      if (!vhdaFinite(mSpkEnv) || mSpkEnv <= 0.0f || mSpkEnv > 1.0f)
+        mSpkEnv = 1.0f;
       Float32 env = mSpkEnv;
       UInt32 frames = numSamples / nch;
       Float32 *p = floatMixBuf2 + firstSample;
       for (UInt32 f = 0; f < frames; f++, p += nch) {
         Float32 peak = 0.0f;
         for (UInt32 c = 0; c < nch && c < 2; c++) {
-          Float32 x = p[c];
+          Float32 x = vhdaFinite(p[c]) ? p[c] : 0.0f;	/* vhda-d6 */
           Float32 y1 = a * (mSpkHp[c][0][1] + x - mSpkHp[c][0][0]);
           mSpkHp[c][0][0] = x; mSpkHp[c][0][1] = y1;
           Float32 y2 = a * (mSpkHp[c][1][1] + y1 - mSpkHp[c][1][0]);
@@ -3858,7 +3875,7 @@ IOReturn VoodooHDAEngine::clipOutputSamples(const void *mixBuf, void *sampleBuf,
           if (m > peak) peak = m;
         }
         for (UInt32 c = 2; c < nch; c++) {	/* surround/extra channels: gain only */
-          p[c] *= g;
+          p[c] = vhdaFinite(p[c]) ? p[c] * g : 0.0f;	/* vhda-d6 */
           Float32 m = p[c] < 0.0f ? -p[c] : p[c];
           if (m > peak) peak = m;
         }
@@ -3870,7 +3887,7 @@ IOReturn VoodooHDAEngine::clipOutputSamples(const void *mixBuf, void *sampleBuf,
         }
         for (UInt32 c = 0; c < nch; c++) {
           Float32 v = p[c] * env;
-          p[c] = v > ceiling ? ceiling : v < -ceiling ? -ceiling : v;	/* safety clamp */
+          p[c] = !vhdaFinite(v) ? 0.0f : v > ceiling ? ceiling : v < -ceiling ? -ceiling : v;	/* safety clamp (d6: NaN-safe) */
         }
       }
       mSpkEnv = env;
