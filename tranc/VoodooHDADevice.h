@@ -472,6 +472,8 @@ public:
 	/* x3l: per-direction OSS levels (the analog output and headset-mic engines share one pcmDevice); vhda-x3l=0 = x3k */
 	bool mX3lFix;
 	void lateProbeCodecs();
+	void restoreCodecLocked(Codec *codec);	/* d5 */
+	void restorePendingCodecsLocked();	/* d5 */
 	/* hdmi-audio x3: device-entry select, mode 3 relink, wake re-arm (all only with vhda-lateprobe) */
 	int mRelinksLeft;
 	int mRelinkAt;	/* mode 3: relink once mLateProbeTicks <= this (0 = no) */

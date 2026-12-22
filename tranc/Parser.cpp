@@ -80,6 +80,7 @@ void VoodooHDADevice::scanCodecs()
 			codec->numFuncGroups = 0;
 			codec->intelVendorNid = 0;
 			codec->lateProbed = false;
+			codec->restorePending = false;
 			codec->cad = i;
 			mCodecs[i] = codec;
 			probeCodec(codec);

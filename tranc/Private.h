@@ -327,6 +327,8 @@ typedef struct _Codec {
 	int	numFuncGroups;
 	nid_t intelVendorNid;	/* Intel display codec vendor widget, 0 if none */
 	bool lateProbed;	/* hdmi-audio: found by lateProbeCodecs() after start (vhda-lateprobe) */
+	bool restorePending;	/* d5: display codec not powered at resume(); restored by the poll timer once it
+				 * raises its STATESTS bit (XeGfx A1 resume pulses the codec wake after display audio power) */
 } Codec;
 
 /* ATI HDMI codec: vendor ID 0x1002 (all known ATI/AMD HDMI codec IDs) */

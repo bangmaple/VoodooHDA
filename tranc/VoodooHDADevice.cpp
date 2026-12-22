@@ -1277,6 +1277,81 @@ bool VoodooHDADevice::suspend()
 /*
  * Powerup and restore HDA bus and codecs state.
  */
+/*
+ * d5: power up and restore one codec after a link reset (the body of the stock resume() codec loop).  mLock held;
+ * dropped around mixerResume() as before.
+ */
+void VoodooHDADevice::restoreCodecLocked(Codec *codec)
+{
+	for (int funcGroupNum = 0; funcGroupNum < codec->numFuncGroups; funcGroupNum++) {
+		FunctionGroup *funcGroup = &codec->funcGroups[funcGroupNum];
+		if (funcGroup->nodeType != HDA_PARAM_FCT_GRP_TYPE_NODE_TYPE_AUDIO) {
+			logMsg("Power down unsupported non-audio FG cad=%d nid=%d to the D3 state...\n",
+					codec->cad, funcGroup->nid);
+			sendCommand(HDA_CMD_SET_POWER_STATE(codec->cad, funcGroup->nid, HDA_CMD_POWER_STATE_D3),
+					codec->cad);
+			continue;
+		}
+
+//			logMsg("Power up audio FG cad=%d nid=%d...\n", funcGroup->codec->cad, funcGroup->nid);
+		powerup(funcGroup);
+		applyAppleALCWakeVerbs(funcGroup);
+//			logMsg("AFG commit...\n");
+		audioCommit(funcGroup);
+//			logMsg("HP switch init...\n");
+		UNLOCK(); // xxx
+		for (int i = 0; i < funcGroup->audio.numPcmDevices; i++) {
+//				logMsg("OSS mixer reinitialization...\n");
+			mixerResume(&funcGroup->audio.pcmDevices[i]);
+		}
+
+		LOCK(); // xxx
+
+		switchInit(funcGroup);
+
+		if (funcGroup->mSwitchEnable)
+			switchHandler(funcGroup, false);
+
+	}
+}
+
+/*
+ * d5: poll timer (mLock held): restore display codecs whose resume() restore was deferred, once XeGfx has powered
+ * display audio and the codec has announced itself in STATESTS.  One register read per tick while pending.
+ */
+void VoodooHDADevice::restorePendingCodecsLocked()
+{
+	UInt16 st = 0;
+	bool read = false;
+	for (int n = 0; n < HDAC_CODEC_MAX; n++) {
+		Codec *codec = mCodecs[n];
+		if (!codec || !codec->restorePending)
+			continue;
+		if (!read) {
+			st = readData16(HDAC_STATESTS);
+			read = true;
+		}
+		if (!HDAC_STATESTS_SDIWAKE(st, n)) {
+			/* not announced: one quiet vendor-id read (single 2 ms wait), in case the wake pulse came before
+			 * the bit could latch; the codec answers only once display audio is powered */
+			codec->restorePending = false;
+			mSendQuiet = true;
+			mSendRetries = 1;
+			UInt32 id = sendCommand(HDA_CMD_GET_PARAMETER(n, 0, HDA_PARAM_VENDOR_ID), n);
+			mSendQuiet = false;
+			mSendRetries = 0;
+			if (id == HDAC_INVALID || (id >> 16) != codec->vendorId) {
+				codec->restorePending = true;
+				continue;
+			}
+		}
+		writeData16(HDAC_STATESTS, (UInt16)(1U << n));
+		codec->restorePending = false;
+		logMsg("VoodooHDA HDMI: codec #%d powered (STATESTS 0x%04x), restoring\n", n, (unsigned)st);
+		restoreCodecLocked(codec);
+	}
+}
+
 bool VoodooHDADevice::resume()
 {
 	logMsg("VoodooHDADevice[%p]::resume\n", this);
@@ -1328,43 +1403,20 @@ bool VoodooHDADevice::resume()
 		Codec *codec = mCodecs[codecNum];
 		if (!codec)
 			continue;
+		codec->restorePending = false;
 		if (codec->lateProbed && !HDAC_STATESTS_SDIWAKE(resumeStateStatus, codecNum)) {
-			/* hdmi-audio: the display codec is not up yet after wake; skip it rather than
-			 * time out on every restore verb */
-			errorMsg("VoodooHDA HDMI: late codec #%d absent after resume (STATESTS 0x%04x), not restored\n",
+			/* d5: the display codec is powered by the display engine; XeGfx powers display audio and pulses the
+			 * codec wake only in its own resume, ~0.8 s (full wake) to ~3.9 s (dark wake) after this point.  Leave
+			 * the codec alone (sendCommands() answers its verbs HDAC_INVALID without touching the link) and restore
+			 * it from the poll timer when its STATESTS bit appears. */
+			codec->restorePending = true;
+			logMsg("VoodooHDA HDMI: codec #%d not powered yet (STATESTS 0x%04x), restore deferred\n",
 					codecNum, (unsigned)resumeStateStatus);
 			continue;
 		}
-		for (int funcGroupNum = 0; funcGroupNum < codec->numFuncGroups; funcGroupNum++) {
-			FunctionGroup *funcGroup = &codec->funcGroups[funcGroupNum];
-			if (funcGroup->nodeType != HDA_PARAM_FCT_GRP_TYPE_NODE_TYPE_AUDIO) {
-				logMsg("Power down unsupported non-audio FG cad=%d nid=%d to the D3 state...\n",
-						codec->cad, funcGroup->nid);
-				sendCommand(HDA_CMD_SET_POWER_STATE(codec->cad, funcGroup->nid, HDA_CMD_POWER_STATE_D3),
-						codec->cad);
-				continue;
-			}
-
-//			logMsg("Power up audio FG cad=%d nid=%d...\n", funcGroup->codec->cad, funcGroup->nid);
-			powerup(funcGroup);
-			applyAppleALCWakeVerbs(funcGroup);
-//			logMsg("AFG commit...\n");
-			audioCommit(funcGroup);
-//			logMsg("HP switch init...\n");
-			UNLOCK(); // xxx
-			for (int i = 0; i < funcGroup->audio.numPcmDevices; i++) {
-//				logMsg("OSS mixer reinitialization...\n");
-				mixerResume(&funcGroup->audio.pcmDevices[i]);
-			}
-
-			LOCK(); // xxx
-
-			switchInit(funcGroup);
-
-			if (funcGroup->mSwitchEnable)
-				switchHandler(funcGroup, false);
-
-		}
+		if (codec->lateProbed)
+			writeData16(HDAC_STATESTS, (UInt16)(1U << codecNum));
+		restoreCodecLocked(codec);
 	}
 
 	for (int i = 0; i < mNumChannels; i++) {
@@ -1438,6 +1490,13 @@ bool VoodooHDADevice::resetController(bool wakeup)
 	/* Reset DMA position buffer. */
 	writeData32(HDAC_DPIBLBASE, 0);
 	writeData32(HDAC_DPIBUBASE, 0);
+
+	/* d5: STATESTS is not cleared by CRST (HDA 1.0a 3.3.9), so a bit raised before suspend survived the link reset
+	 * and resume() took the unpowered display codec for present (65 verb TIMEOUTs, ~2 s, on every dark wake).
+	 * Clear it while the link is still out of reset, as Linux snd_hdac_bus_reset_link() does; after the reset
+	 * every set bit is a codec that announced itself on this link-up. */
+	if (readData32(HDAC_GCTL) & HDAC_GCTL_CRST)
+		writeData16(HDAC_STATESTS, HDAC_STATESTS_SDIWAKE_MASK);
 
 	/* Reset the controller. The reset must remain asserted for a minimum of 100us. */
 	gctl = readData32(HDAC_GCTL);
@@ -2258,6 +2317,13 @@ void VoodooHDADevice::sendCommands(CommandList *commands, nid_t cad)
 	}
 
 	codec = mCodecs[cad];
+	if (codec->restorePending) {
+		/* d5: display codec unpowered since the last link reset (restore deferred): it cannot answer */
+		for (int i = 0; i < commands->numCommands; i++)
+			if (commands->responses)
+				commands->responses[i] = HDAC_INVALID;
+		return;
+	}
 	codec->commands = commands;
 	codec->numRespReceived = 0;
 	codec->numVerbsSent = 0;
@@ -3015,6 +3081,7 @@ void VoodooHDADevice::timeoutOccurred(OSObject *owner, IOTimerEventSource *sourc
 		device->unlock(__FUNCTION__);
 		return;
 	}
+	device->restorePendingCodecsLocked();	/* d5 */
 	device->intelHdmiPollPresence();
 	if (device->mMicLedDirty && device->mMicLedMode && !device->mPmIdle)	/* micmute-led x3m: after a wake */
 		device->mMicLedDirty = !device->micLedWrite(device->mMicLedMode, device->mMicLedState);
